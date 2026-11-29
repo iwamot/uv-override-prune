@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import tomlkit
-from packaging.requirements import Requirement
+from packaging.requirements import InvalidRequirement, Requirement
 from tomlkit.items import InlineTable, Item
 
 from .analyze import (
@@ -178,7 +178,7 @@ def evaluate_entry(
 
     try:
         req = Requirement(entry)
-    except Exception:  # noqa: BLE001
+    except InvalidRequirement:
         return Result(status="error", value="parse error")
 
     if not is_pure_lower_bound(req):
