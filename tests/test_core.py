@@ -1,9 +1,9 @@
+from itertools import permutations, product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import tomlkit
-from hypothesis import example, given, settings
-from hypothesis import strategies as st
+from enumeration import sequences
 from packaging.version import Version
 
 from uv_override_prune.analyze import Result
@@ -33,39 +33,49 @@ override-dependencies = ["httpcore>=1.0"]
 """
 
 
-REPORT_ROWS = st.lists(
-    st.tuples(
-        st.integers(0, 20),
-        st.sampled_from(["override-dependencies", "constraint-dependencies"]),
-        st.sampled_from(["foo>=1.0", "bar>=2.0", "baz>=3.0"]),
-        st.text(max_size=20),
-    ),
-    max_size=8,
-)
+SECTIONS = ["override-dependencies", "constraint-dependencies"]
+# Text that TOML has to quote or escape, and text outside ASCII.
+NOTES = ["", 'say "hi" \\ bye', "日本語\nnext line"]
 
 
-@settings(max_examples=200, derandomize=True, database=None, deadline=None)
-@example(prunable=[], kept=[], skipped=[], errors=[])
-@example(
-    prunable=[
-        (3, "override-dependencies", "foo>=1.0", "2.0"),
-        (1, "constraint-dependencies", "bar>=2.0", "3.0"),
-        (2, "override-dependencies", "foo>=1.0", "(duplicate)"),
-    ],
-    kept=[(0, "constraint-dependencies", "foo>=1.0", "1.0")],
-    skipped=[(4, "override-dependencies", "baz>=3.0", "(has-marker)")],
-    errors=[(5, "constraint-dependencies", "baz>=3.0", "lock failed")],
-)
-@example(
-    prunable=[(0, "override-dependencies", "foo>=1.0", "2.0")],
-    kept=[],
-    skipped=[],
-    errors=[],
-)
-@given(prunable=REPORT_ROWS, kept=REPORT_ROWS, skipped=REPORT_ROWS, errors=REPORT_ROWS)
-def test_audit_report_preserves_outcomes_and_failure_priority(
-    prunable, kept, skipped, errors
-):
+def test_audit_report_preserves_outcomes_and_failure_priority():
+    # Equal ranks across categories check that the report keeps the order the
+    # entries arrived in.
+    pool = list(product([0, 1], SECTIONS, ["foo>=1.0", "bar>=2.0"], ["2.0"]))
+    singles = [[]] + [[row] for row in pool]
+    cases = list(product(singles, repeat=4))
+    for category in range(4):
+        for rows in sequences(pool, 2):
+            case = [[], [], [], []]
+            case[category] = rows
+            cases.append(tuple(case))
+    cases += [
+        (
+            [
+                (3, SECTIONS[0], "foo>=1.0", "2.0"),
+                (1, SECTIONS[1], "bar>=2.0", "3.0"),
+                (2, SECTIONS[0], "foo>=1.0", "(duplicate)"),
+            ],
+            [(0, SECTIONS[1], "foo>=1.0", "1.0")],
+            [(4, SECTIONS[0], "baz>=3.0", "(has-marker)")],
+            [(5, SECTIONS[1], "baz>=3.0", "lock failed")],
+        ),
+        ([(0, SECTIONS[0], "foo>=1.0", "2.0")], [], [], []),
+    ]
+    cases += [
+        (
+            [(0, SECTIONS[0], "foo>=1.0", note)],
+            [],
+            [],
+            [(1, SECTIONS[1], "bar>=2.0", note)],
+        )
+        for note in NOTES
+    ]
+    for case in cases:
+        check_report_outcomes_and_failure_priority(*case)
+
+
+def check_report_outcomes_and_failure_priority(prunable, kept, skipped, errors):
     def ordered(status, rows):
         return sorted(
             [
@@ -128,26 +138,31 @@ PREFLIGHT_CASES = [
 ]
 
 
-@settings(max_examples=200, derandomize=True, database=None, deadline=None)
-@example(
-    section="override-dependencies",
-    name="foo",
-    version=1,
-    field="dependencies",
-    other_fields=[],
-    cases=PREFLIGHT_CASES + [PREFLIGHT_CASES[0], PREFLIGHT_CASES[-1]],
-)
-@given(
-    section=st.sampled_from(["override-dependencies", "constraint-dependencies"]),
-    name=st.sampled_from(["foo", "some-package", "flask-login"]),
-    version=st.integers(1, 20),
-    field=st.sampled_from(["dependencies", "optional-dependencies", "requires-python"]),
-    other_fields=st.lists(
-        st.sampled_from(["version", "classifiers", "readme", "license"]), unique=True
-    ),
-    cases=st.lists(st.sampled_from(PREFLIGHT_CASES), max_size=30),
-)
-def test_section_preflight_preserves_reasons_and_duplicate_order(
+def test_section_preflight_preserves_reasons_and_duplicate_order():
+    every_case = PREFLIGHT_CASES + [PREFLIGHT_CASES[0], PREFLIGHT_CASES[-1]]
+    metadata = [
+        (section, name, version, field, list(other_fields))
+        for section, name, version, field in product(
+            SECTIONS,
+            ["foo", "some-package", "flask-login"],
+            [1, 10],
+            ["dependencies", "optional-dependencies", "requires-python"],
+        )
+        for length in range(3)
+        for other_fields in permutations(
+            ["version", "classifiers", "readme", "license"], length
+        )
+    ]
+    runs = [(*fields, every_case) for fields in metadata]
+    runs += [
+        ("override-dependencies", "foo", 1, "dependencies", [], cases)
+        for cases in sequences(PREFLIGHT_CASES, 2)
+    ]
+    for run in runs:
+        check_preflight_reasons_and_duplicate_order(*run)
+
+
+def check_preflight_reasons_and_duplicate_order(
     section, name, version, field, other_fields, cases
 ):
     identities = [identity for identity, _, _ in cases]
@@ -179,28 +194,22 @@ def test_section_preflight_preserves_reasons_and_duplicate_order(
     assert items == original
 
 
-FIX_ROWS = st.one_of(
-    st.none(),
-    st.lists(
-        st.tuples(st.integers(0, 20), st.integers(0, 3), st.integers(0, 3)), max_size=5
-    ),
-)
+def test_fix_removes_selected_occurrences_and_preserves_project():
+    # A row is (version, copies kept, copies removed).
+    row_lists = [None, *sequences(list(product([1], range(3), range(3))), 2)]
+    other = [(1, 1, 2), (2, 2, 0)]
+    cases = [(rows, None, "", False) for rows in row_lists]
+    cases += [(other, rows, "", False) for rows in row_lists]
+    cases += [
+        ([(1, 1, 2), (2, 2, 0)], [(1, 0, 2)], note, locked)
+        for note, locked in product(NOTES, [False, True])
+    ]
+    cases.append((None, [], "", False))
+    for case in cases:
+        check_fix_removes_selected_occurrences(*case)
 
 
-@settings(max_examples=200, derandomize=True, database=None, deadline=None)
-@example(
-    overrides=[(1, 1, 2), (2, 2, 0)], constraints=[(1, 0, 2)], note="", locked=True
-)
-@example(overrides=None, constraints=[], note="", locked=False)
-@given(
-    overrides=FIX_ROWS,
-    constraints=FIX_ROWS,
-    note=st.text(max_size=20),
-    locked=st.booleans(),
-)
-def test_fix_removes_selected_occurrences_and_preserves_project(
-    overrides, constraints, note, locked
-):
+def check_fix_removes_selected_occurrences(overrides, constraints, note, locked):
     metadata = {
         "project": {"name": "demo", "description": note},
         "tool": {"other": {"note": note}},
@@ -272,47 +281,34 @@ def test_fix_removes_selected_occurrences_and_preserves_project(
         assert path.read_text() == after.text
 
 
-@settings(max_examples=100, derandomize=True, database=None, deadline=None)
-@example(mode="absent", critical_fields=[], other_fields=[], position=0)
-@example(mode="static", critical_fields=[], other_fields=[], position=0)
-@example(mode="dynamic", critical_fields=["dependencies"], other_fields=[], position=0)
-@example(
-    mode="dynamic",
-    critical_fields=["optional-dependencies"],
-    other_fields=[],
-    position=0,
-)
-@example(
-    mode="dynamic", critical_fields=["requires-python"], other_fields=[], position=0
-)
-@example(
-    mode="dynamic",
-    critical_fields=[],
-    other_fields=["version", "description", "classifiers", "readme", "license", "urls"],
-    position=0,
-)
-@given(
-    mode=st.sampled_from(["absent", "static", "dynamic"]),
-    critical_fields=st.lists(
-        st.sampled_from(["dependencies", "optional-dependencies", "requires-python"]),
-        unique=True,
-    ),
-    other_fields=st.lists(
-        st.sampled_from(
-            ["version", "description", "classifiers", "readme", "license", "urls"]
-        ),
-        unique=True,
-    ),
-    position=st.integers(0, 9),
-)
-def test_audit_skips_only_projects_with_dynamic_resolution_metadata(
+def test_audit_skips_only_projects_with_dynamic_resolution_metadata():
+    critical = ["dependencies", "optional-dependencies", "requires-python"]
+    others = [
+        [],
+        ["version"],
+        ["description", "classifiers", "readme"],
+        ["version", "description", "classifiers", "readme", "license", "urls"],
+    ]
+    cases = [("absent", [], [], 0), ("static", [], [], 0)]
+    cases += [
+        ("dynamic", list(critical_fields), other_fields, position)
+        for length in range(3)
+        for critical_fields in permutations(critical, length)
+        for other_fields in others
+        for position in sorted({0, len(other_fields)})
+    ]
+    for case in cases:
+        check_skips_only_dynamic_resolution_metadata(*case)
+
+
+def check_skips_only_dynamic_resolution_metadata(
     mode, critical_fields, other_fields, position
 ):
     # The two input groups encode whether resolution needs a build; their
     # interleaving must not change whether a dependency-free project is audited.
     fields = other_fields.copy()
     for field in critical_fields:
-        fields.insert(position % (len(fields) + 1), field)
+        fields.insert(position, field)
     blocked = mode == "dynamic" and bool(critical_fields)
     expected = (
         Result("skip", "(dynamic-metadata)") if blocked else Result("prune", "(unused)")
