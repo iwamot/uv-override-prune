@@ -21,6 +21,15 @@ class Result:
     value: str  # resolved version, "(unused)", "(non-lower-bound)", or error tag
 
 
+def is_scoped(entry: str) -> bool:
+    """True if `entry` is a scoped override table rather than a requirement.
+
+    `load_targets` keeps a table entry as its inline-table text, and a
+    PEP 508 requirement cannot start with `{`.
+    """
+    return entry.startswith("{")
+
+
 def is_pure_lower_bound(req: Requirement) -> bool:
     """True if the specifier uses only '>=' and/or '>' operators."""
     ops = {spec.operator for spec in req.specifier}
