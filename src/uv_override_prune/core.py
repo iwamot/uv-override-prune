@@ -13,6 +13,7 @@ from pathlib import Path
 
 import tomlkit
 from packaging.requirements import Requirement
+from tomlkit.items import InlineTable, Item
 
 from .analyze import (
     Result,
@@ -20,6 +21,7 @@ from .analyze import (
     duplicate_indexes,
     find_resolved_versions,
     is_pure_lower_bound,
+    is_scoped,
 )
 from .rewrite import (
     dynamic_build_fields,
@@ -134,7 +136,7 @@ def load_targets(pyproject_path: Path | str) -> AuditTargets:
             arr = get_uv_array(doc, section)
         except (KeyError, TypeError):
             continue
-        sections.append((section, tuple(str(e) for e in arr)))
+        sections.append((section, tuple(_entry_text(e) for e in arr)))
 
     return AuditTargets(
         text=text,
@@ -142,6 +144,17 @@ def load_targets(pyproject_path: Path | str) -> AuditTargets:
         lock_text=lock_text,
         sections=tuple(sections),
     )
+
+
+def _entry_text(item: Item) -> str:
+    """The text an entry is shown and matched by.
+
+    A string entry is its requirement. A scoped override is a table, so
+    it is kept as written in pyproject.toml.
+    """
+    if isinstance(item, InlineTable):
+        return item.as_string()
+    return str(item)
 
 
 def evaluate_entry(
@@ -160,6 +173,9 @@ def evaluate_entry(
     verdict matches what `uv lock` does after `--fix` in the real project
     rather than a from-scratch resolution that upgrades everything.
     """
+    if is_scoped(entry):
+        return Result(status="skip", value="(scoped)")
+
     try:
         req = Requirement(entry)
     except Exception:  # noqa: BLE001

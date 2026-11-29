@@ -119,6 +119,11 @@ PREFLIGHT_CASES = [
     ("url", "{name} @ https://example.com/package.whl", "(non-lower-bound)"),
     ("marked-ge", '{name}>={version}.0; python_version >= "3.10"', "(has-marker)"),
     ("marked-eq", '{name}=={version}.0; python_version >= "3.10"', "(non-lower-bound)"),
+    (
+        None,
+        '{{ package = {{ name = "{name}" }}, dependencies = ["dep>={version}.0"] }}',
+        "(scoped)",
+    ),
     (None, "not a valid req", "parse error"),
 ]
 
@@ -149,7 +154,7 @@ def test_section_preflight_preserves_reasons_and_duplicate_order(
     expected = [
         Result("prune", "(duplicate)")
         if identity is not None and identities.index(identity) != index
-        else Result("error" if identity is None else "skip", reason)
+        else Result("error" if reason == "parse error" else "skip", reason)
         for index, (identity, _, reason) in enumerate(cases)
     ]
     items = [
@@ -413,3 +418,23 @@ missing-local = { path = "missing-local" }
     assert report.exit_code(fixed=False) == 2
     assert report.exit_code(fixed=True) == 2
     assert (tmp_path / "pyproject.toml").read_text() == original
+
+
+def test_scoped_override_is_read_as_written_and_left_by_fix():
+    scoped = '{ package = { name = "httpx" }, dependencies = ["anyio>=4.0"] }'
+    original = (
+        '[project]\nname = "demo"\n\n[tool.uv]\n'
+        f'override-dependencies = [\n    "idna>=3.0",\n    {scoped},\n]\n'
+    )
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "pyproject.toml"
+        path.write_text(original)
+        targets = load_targets(path)
+        assert targets.sections == (("override-dependencies", ("idna>=3.0", scoped)),)
+        results = list(
+            evaluate_section(targets, "override-dependencies", [scoped, scoped])
+        )
+        assert results == [Result("skip", "(scoped)"), Result("skip", "(scoped)")]
+
+        apply_fix(path, {"override-dependencies": ["idna>=3.0"]})
+        assert load_targets(path).sections == (("override-dependencies", (scoped,)),)
