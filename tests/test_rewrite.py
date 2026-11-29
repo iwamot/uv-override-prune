@@ -1,9 +1,9 @@
 from collections.abc import Mapping
+from itertools import permutations, product
 from pathlib import Path
 
 import tomlkit
-from hypothesis import example, given, settings
-from hypothesis import strategies as st
+from enumeration import sequences
 from packaging.version import Version
 
 from uv_override_prune.rewrite import (
@@ -11,30 +11,51 @@ from uv_override_prune.rewrite import (
     rewrite_paths,
 )
 
+# Text that TOML has to quote or escape, and text outside ASCII.
+DESCRIPTIONS = ["", 'say "hi" \\ bye', "日本語\nnext line"]
 
-@settings(max_examples=200, derandomize=True, database=None, deadline=None)
-@example(
-    source_mode="paths",
-    workspace_mode="members",
-    directory="demo",
-    name="local-pkg",
-    sources=[0, 1, 2, 3, 4],
-    members=[4, 3, 2, 1, 0, 0],
-    readme=0,
-    description="",
-)
-@given(
-    source_mode=st.sampled_from(["absent", "empty", "git", "paths"]),
-    workspace_mode=st.sampled_from(["absent", "exclude", "members"]),
-    directory=st.text(alphabet="abcXYZ012-_", min_size=1, max_size=12),
-    name=st.text(alphabet="abcXYZ012-_ 日本語", min_size=1, max_size=12),
-    sources=st.lists(st.integers(0, 4), max_size=8),
-    members=st.lists(st.integers(0, 4), max_size=8),
-    readme=st.integers(0, 4),
-    description=st.text(max_size=20),
-)
-def test_lock_input_preserves_path_targets_and_other_metadata(
-    source_mode, workspace_mode, directory, name, sources, members, readme, description
+
+def test_lock_input_preserves_path_targets_and_other_metadata():
+    # Path lists matter only where a table holds them, so the other layouts
+    # take one list.
+    structures = [
+        (source_mode, workspace_mode, sources, sources[::-1] + [0], readme)
+        for source_mode, workspace_mode in product(
+            ["absent", "empty", "git", "paths"], ["absent", "exclude", "members"]
+        )
+        for sources in (
+            sequences(range(5), 2)
+            if source_mode == "paths" or workspace_mode == "members"
+            else [[]]
+        )
+        for readme in (len(sources), 4)
+    ]
+    texts = [
+        (directory, name, description)
+        for directory, name, description in product(
+            ["demo", "X-_0"], ["local-pkg", "日本語 pkg", "a_b-C"], DESCRIPTIONS
+        )
+    ]
+    cases = [("demo", "local-pkg", "", *structure) for structure in structures]
+    cases += [(*text, "paths", "members", [0, 3], [4, 1], 2) for text in texts]
+    cases.append(
+        (
+            "demo",
+            "local-pkg",
+            "",
+            "paths",
+            "members",
+            [0, 1, 2, 3, 4],
+            [4, 3, 2, 1, 0, 0],
+            0,
+        )
+    )
+    for case in cases:
+        check_path_targets_and_other_metadata(*case)
+
+
+def check_path_targets_and_other_metadata(
+    directory, name, description, source_mode, workspace_mode, sources, members, readme
 ):
     base = Path("/projects") / directory / "project"
     # Each spelling has a known target independent of the path rewriter.
@@ -118,43 +139,57 @@ def test_rewrite_paths_handles_non_string_source_path():
     assert tomlkit.dumps(doc) == original
 
 
-@settings(max_examples=200, derandomize=True, database=None, deadline=None)
-@example(
-    section="override-dependencies",
-    name="click",
-    version=8,
-    entries=[(True, "click>=8.0"), (False, "foo>=1.0"), (True, "Click >= 8.0.0")],
-    description="",
-)
-@example(
-    section="override-dependencies",
-    name="bar",
-    version=2,
-    entries=[(False, "foo>=1.0"), (True, "bar>=2.0"), (False, "baz>=3.0")],
-    description="",
-)
-@given(
-    section=st.sampled_from(["override-dependencies", "constraint-dependencies"]),
-    name=st.sampled_from(["click", "bar", "some-package"]),
-    version=st.integers(1, 20),
-    entries=st.lists(
-        st.sampled_from(
-            [
-                (True, "{name}>={version}.0"),
-                (True, "{alias} >= {version}.0.0"),
-                (False, "foo>=1.0"),
-                (False, "{name}>={version}.1"),
-                (False, "{name}>{version}.0"),
-                (False, "{name}[feature]>={version}.0"),
-                (False, '{name}>={version}.0; python_version >= "3.10"'),
-                (False, "not a valid req"),
-            ]
+REMOVAL_TEMPLATES = [
+    (True, "{name}>={version}.0"),
+    (True, "{alias} >= {version}.0.0"),
+    (False, "foo>=1.0"),
+    (False, "{name}>={version}.1"),
+    (False, "{name}>{version}.0"),
+    (False, "{name}[feature]>={version}.0"),
+    (False, '{name}>={version}.0; python_version >= "3.10"'),
+    (False, "not a valid req"),
+]
+SECTIONS = ["override-dependencies", "constraint-dependencies"]
+
+
+def test_preparing_lock_input_removes_only_equivalent_requirements():
+    cases = [
+        (section, name, version, entries, "")
+        for section, name, version in product(
+            SECTIONS, ["click", "bar", "some-package"], [1, 10]
+        )
+        for entries in sequences(REMOVAL_TEMPLATES, 2)
+    ]
+    cases += [
+        (SECTIONS[0], "some-package", 1, entries, "")
+        for entries in sequences(REMOVAL_TEMPLATES, 3)
+        if len(entries) == 3
+    ]
+    cases += [
+        (section, "click", 8, REMOVAL_TEMPLATES[:3], description)
+        for section, description in product(SECTIONS, DESCRIPTIONS)
+    ]
+    cases += [
+        (
+            SECTIONS[0],
+            "click",
+            8,
+            [(True, "click>=8.0"), (False, "foo>=1.0"), (True, "Click >= 8.0.0")],
+            "",
         ),
-        max_size=20,
-    ),
-    description=st.text(max_size=30),
-)
-def test_preparing_lock_input_removes_only_equivalent_requirements(
+        (
+            SECTIONS[0],
+            "bar",
+            2,
+            [(False, "foo>=1.0"), (True, "bar>=2.0"), (False, "baz>=3.0")],
+            "",
+        ),
+    ]
+    for case in cases:
+        check_removes_only_equivalent_requirements(*case)
+
+
+def check_removes_only_equivalent_requirements(
     section, name, version, entries, description
 ):
     target = f"{name}>={version}.0"
@@ -187,42 +222,36 @@ def test_preparing_lock_input_removes_only_equivalent_requirements(
     assert prepare_modified_text(result, section, target, Path("/")) == result
 
 
-@settings(max_examples=200, derandomize=True, database=None, deadline=None)
-@example(mode="dynamic_version", fields=[], position=0, static_version="1.2.3", note="")
-@example(
-    mode="dynamic_version",
-    fields=["dependencies"],
-    position=0,
-    static_version="1.2.3",
-    note="",
-)
-@example(
-    mode="dynamic_version",
-    fields=["classifiers", "requires-python"],
-    position=1,
-    static_version="1.2.3",
-    note="",
-)
-@given(
-    mode=st.sampled_from(["absent", "static", "other_dynamic", "dynamic_version"]),
-    fields=st.lists(
-        st.sampled_from(
-            [
-                "dependencies",
-                "optional-dependencies",
-                "requires-python",
-                "classifiers",
-                "readme",
-                "license",
-            ]
-        ),
-        unique=True,
-    ),
-    position=st.integers(0, 6),
-    static_version=st.sampled_from(["1.2.3", "2.0rc1", "0.1.dev1"]),
-    note=st.text(max_size=20),
-)
-def test_lock_input_has_static_version_without_changing_other_metadata(
+DYNAMIC_FIELDS = [
+    "dependencies",
+    "optional-dependencies",
+    "requires-python",
+    "classifiers",
+    "readme",
+    "license",
+]
+
+
+def test_lock_input_has_static_version_without_changing_other_metadata():
+    field_lists = [
+        list(fields)
+        for length in range(3)
+        for fields in permutations(DYNAMIC_FIELDS, length)
+    ]
+    cases = [("absent", [], 0, "1.2.3")]
+    cases += [("static", [], 0, v) for v in ["1.2.3", "2.0rc1", "0.1.dev1"]]
+    cases += [("other_dynamic", fields, 0, "1.2.3") for fields in field_lists]
+    cases += [
+        ("dynamic_version", fields, position, "1.2.3")
+        for fields in field_lists
+        for position in range(len(fields) + 1)
+    ]
+    for note in DESCRIPTIONS:
+        for case in cases:
+            check_static_version_without_changing_other_metadata(*case, note)
+
+
+def check_static_version_without_changing_other_metadata(
     mode, fields, position, static_version, note
 ):
     original: dict[str, object] = {
@@ -242,7 +271,7 @@ def test_lock_input_has_static_version_without_changing_other_metadata(
         project["dynamic"] = expected_project["dynamic"] = fields
     elif mode == "dynamic_version":
         dynamic = fields.copy()
-        dynamic.insert(position % (len(fields) + 1), "version")
+        dynamic.insert(position, "version")
         project["dynamic"] = dynamic
         if fields:
             expected_project["dynamic"] = fields
