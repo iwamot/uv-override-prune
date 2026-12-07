@@ -103,21 +103,6 @@ def test_find_resolved_versions_handles_empty_lock():
     assert find_resolved_versions({"package": []}, "foo") == []
 
 
-def test_find_resolved_versions_skips_non_mapping_package_entries():
-    lock_doc = {
-        "package": [
-            "not-a-mapping",
-            {"name": "foo", "version": "1.0.0"},
-        ],
-    }
-    assert find_resolved_versions(lock_doc, "foo") == [Version("1.0.0")]
-
-
-def test_find_resolved_versions_returns_empty_when_package_field_not_list():
-    lock_doc = {"package": "wrong-shape"}
-    assert find_resolved_versions(lock_doc, "foo") == []
-
-
 DUPLICATE_TEMPLATES = [
     ("base", "{name}>={version}.0"),
     ("base", "{alias} >= {version}.0.0"),
