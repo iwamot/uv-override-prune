@@ -107,14 +107,9 @@ def find_resolved_versions(
     PEP 503.
     """
     target = canonicalize_name(pkg)
-    packages = lock_doc.get("package")
-    if not isinstance(packages, list):
-        return []
-    found: list[Version] = []
-    for raw_entry in packages:
-        if not isinstance(raw_entry, Mapping):
-            continue
-        entry = cast(Mapping[str, object], raw_entry)
-        if canonicalize_name(str(entry.get("name", ""))) == target:
-            found.append(Version(str(entry.get("version", ""))))
-    return found
+    packages = cast(list[Mapping[str, object]], lock_doc.get("package", []))
+    return [
+        Version(str(entry.get("version", "")))
+        for entry in packages
+        if canonicalize_name(str(entry.get("name", ""))) == target
+    ]
