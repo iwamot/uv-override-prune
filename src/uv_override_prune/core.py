@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 
 import tomlkit
@@ -116,6 +117,14 @@ class AuditTargets:
     lock_text: str | None
     sections: tuple[tuple[str, tuple[str, ...]], ...]
 
+    @cached_property
+    def needs_build(self) -> bool:
+        """Whether uv can lock the project only by building it.
+
+        The same for every entry, so the TOML is parsed once per audit.
+        """
+        return bool(dynamic_build_fields(tomlkit.parse(self.text)))
+
 
 def load_targets(pyproject_path: Path | str) -> AuditTargets:
     """Read a pyproject.toml and collect the override/constraint targets.
@@ -187,7 +196,7 @@ def evaluate_entry(
     if req.marker is not None:
         return Result(status="skip", value="(has-marker)")
 
-    if dynamic_build_fields(tomlkit.parse(targets.text)):
+    if targets.needs_build:
         return Result(status="skip", value="(dynamic-metadata)")
 
     modified_text = prepare_modified_text(
