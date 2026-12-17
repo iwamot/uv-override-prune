@@ -117,18 +117,18 @@ PREFLIGHT_CASES = [
     ("gt", "{name}>{version}.0", "(dynamic-metadata)"),
     ("lower-bounds", "{name}>={version}.0,>{version}.1", "(dynamic-metadata)"),
     ("extras", "{name}[feature]>={version}.0", "(dynamic-metadata)"),
-    ("eq", "{name}=={version}.0", "(non-lower-bound)"),
-    ("compatible", "{name}~={version}.0", "(non-lower-bound)"),
-    ("ne", "{name}!={version}.0", "(non-lower-bound)"),
-    ("le", "{name}<={version}.0", "(non-lower-bound)"),
-    ("lt", "{name}<{version}.0", "(non-lower-bound)"),
-    ("arbitrary", "{name}==={version}.0", "(non-lower-bound)"),
-    ("exclusion", "{name}>={version}.0,!={version}.1", "(non-lower-bound)"),
-    ("range", "{name}>={version}.0,<{version}.2", "(non-lower-bound)"),
-    ("unbounded", "{name}", "(non-lower-bound)"),
-    ("url", "{name} @ https://example.com/package.whl", "(non-lower-bound)"),
+    ("eq", "{name}=={version}.0", "(dynamic-metadata)"),
+    ("compatible", "{name}~={version}.0", "(dynamic-metadata)"),
+    ("ne", "{name}!={version}.0", "(unsupported-specifier)"),
+    ("le", "{name}<={version}.0", "(dynamic-metadata)"),
+    ("lt", "{name}<{version}.0", "(dynamic-metadata)"),
+    ("arbitrary", "{name}==={version}.0", "(unsupported-specifier)"),
+    ("exclusion", "{name}>={version}.0,!={version}.1", "(unsupported-specifier)"),
+    ("range", "{name}>={version}.0,<{version}.2", "(dynamic-metadata)"),
+    ("unbounded", "{name}", "(unsupported-specifier)"),
+    ("url", "{name} @ https://example.com/package.whl", "(unsupported-specifier)"),
     ("marked-ge", '{name}>={version}.0; python_version >= "3.10"', "(has-marker)"),
-    ("marked-eq", '{name}=={version}.0; python_version >= "3.10"', "(non-lower-bound)"),
+    ("marked-eq", '{name}=={version}.0; python_version >= "3.10"', "(has-marker)"),
     (
         None,
         '{{ package = {{ name = "{name}" }}, dependencies = ["dep>={version}.0"] }}',
@@ -434,3 +434,38 @@ def test_scoped_override_is_read_as_written_and_left_by_fix():
 
         apply_fix(path, {"override-dependencies": ["idna>=3.0"]})
         assert load_targets(path).sections == (("override-dependencies", (scoped,)),)
+
+
+def test_audit_prunes_upper_bounds_only_when_something_else_enforces_them(tmp_path):
+    """Runs the real `uv lock` and reads metadata from PyPI.
+
+    requests 2.32.3 declares urllib3<3 and certifi without an upper bound;
+    requests 2.28.0 declares urllib3<1.27.
+    """
+    cases = [
+        ("requests==2.32.3", "urllib3~=2.1", "prune", ""),
+        ("requests==2.32.3", "urllib3>=2.1,<2.999", "keep", "upper bound later)"),
+        ("requests==2.32.3", "certifi<9999", "keep", "upper bound later)"),
+        ("requests==2.28.0", "urllib3>=1.26,<3", "prune", ""),
+        ("urllib3<3", "urllib3<3", "prune", ""),
+    ]
+    for index, (dependency, entry, status, suffix) in enumerate(cases):
+        project = tmp_path / str(index)
+        project.mkdir()
+        text = tomlkit.dumps(
+            {
+                "project": {
+                    "name": "exp",
+                    "version": "0.1.0",
+                    "requires-python": ">=3.12",
+                    "dependencies": [dependency],
+                },
+                "tool": {"uv": {"override-dependencies": [entry]}},
+            }
+        )
+        (project / "pyproject.toml").write_text(text)
+
+        (result,) = audit(project / "pyproject.toml").entries
+
+        assert result.status == status, (dependency, entry, result)
+        assert result.result.value.endswith(suffix), (dependency, entry, result)

@@ -7,13 +7,16 @@ and the `uv lock` subprocess for the CLI.
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property
+from http.client import HTTPException
 from pathlib import Path
 
 import tomlkit
 from packaging.requirements import InvalidRequirement, Requirement
+from packaging.utils import canonicalize_name
+from packaging.version import Version
 from tomlkit.items import InlineTable, Item
 
 from .analyze import (
@@ -21,9 +24,16 @@ from .analyze import (
     classify,
     duplicate_indexes,
     find_resolved_versions,
-    is_pure_lower_bound,
     is_scoped,
+    is_supported,
 )
+from .bounds import (
+    find_consumers,
+    ranges_beyond,
+    ranges_in_metadata,
+    still_reachable,
+)
+from .fetch import fetch_metadata
 from .rewrite import (
     dynamic_build_fields,
     get_uv_array,
@@ -125,6 +135,11 @@ class AuditTargets:
         """
         return bool(dynamic_build_fields(tomlkit.parse(self.text)))
 
+    @cached_property
+    def lock_doc(self) -> Mapping[str, object]:
+        """The project's parsed `uv.lock`; empty without a lockfile."""
+        return tomlkit.parse(self.lock_text or "")
+
 
 def load_targets(pyproject_path: Path | str) -> AuditTargets:
     """Read a pyproject.toml and collect the override/constraint targets.
@@ -190,8 +205,8 @@ def evaluate_entry(
     except InvalidRequirement:
         return Result(status="error", value="parse error")
 
-    if not is_pure_lower_bound(req):
-        return Result(status="skip", value="(non-lower-bound)")
+    if not is_supported(req):
+        return Result(status="skip", value="(unsupported-specifier)")
 
     if req.marker is not None:
         return Result(status="skip", value="(has-marker)")
@@ -216,7 +231,58 @@ def evaluate_entry(
         lock_doc = tomlkit.parse((tmp_path / "uv.lock").read_text())
 
     resolved = find_resolved_versions(lock_doc, req.name)
-    return classify(req, resolved)
+    installed = find_resolved_versions(targets.lock_doc, req.name)
+    result = classify(req, resolved, installed)
+    if result.status == "prune" and resolved:
+        return _check_upper_bound(req, resolved, lock_doc) or result
+    return result
+
+
+def _check_upper_bound(
+    req: Requirement,
+    resolved: Sequence[Version],
+    lock_doc: Mapping[str, object],
+) -> Result | None:
+    """Why `req` cannot be pruned for its upper bound; None when it can.
+
+    `lock_doc` is the resolution without the entry. Each upper bound must
+    be enforced by a range that some package in it declares. uv.lock has
+    those ranges only for local packages, so the rest are read from the
+    index, and only when the local ones don't settle it.
+    """
+    beyond = ranges_beyond(req.specifier)
+    consumers = find_consumers(lock_doc, req.name) if beyond else []
+    for consumer in consumers:
+        if consumer.ranges is not None:
+            beyond = still_reachable(consumer.ranges, beyond)
+
+    unavailable: list[str] = []
+    failed: list[str] = []
+    for consumer in consumers:
+        if not beyond:
+            break
+        if consumer.ranges is not None:
+            continue
+        url = consumer.metadata_url
+        try:
+            text = None if url is None else fetch_metadata(url)
+        except (OSError, HTTPException):
+            failed.append(consumer.name)
+            continue
+        if text is None:
+            unavailable.append(consumer.name)
+            continue
+        ranges = ranges_in_metadata(text, canonicalize_name(req.name))
+        beyond = still_reachable(ranges, beyond)
+
+    if not beyond:
+        return None
+    if failed:
+        return Result("error", f"(metadata fetch failed: {', '.join(failed)})")
+    if unavailable:
+        return Result("skip", f"(no metadata: {', '.join(unavailable)})")
+    versions = ", ".join(str(v) for v in sorted(set(resolved)))
+    return Result("keep", f"{versions} (may go past the upper bound later)")
 
 
 def evaluate_section(
@@ -241,9 +307,10 @@ def evaluate_section(
 def audit(pyproject_path: Path | str) -> AuditReport:
     """Audit a pyproject.toml for redundant override/constraint entries.
 
-    Iterates over `>=` / `>` entries in `[tool.uv].override-dependencies`
-    and `constraint-dependencies`, running `uv lock` once per entry to
-    check whether the natural resolution still satisfies the bound.
+    Iterates over the entries in `[tool.uv].override-dependencies` and
+    `constraint-dependencies`, running `uv lock` once per entry to check
+    whether the natural resolution still satisfies it and can't go past
+    its upper bound later.
     """
     targets = load_targets(pyproject_path)
     entries: list[EntryResult] = []

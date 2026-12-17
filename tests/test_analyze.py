@@ -6,6 +6,7 @@ from packaging.requirements import Requirement
 from packaging.version import Version
 
 from uv_override_prune.analyze import (
+    Result,
     classify,
     duplicate_indexes,
     find_resolved_versions,
@@ -45,6 +46,25 @@ def test_classification_agrees_with_numeric_bounds():
         assert result.value == (expected if releases else "(unused)"), case
         assert classify(req, resolved[::-1]) == result, case
         assert classify(req, resolved + resolved) == result, case
+
+
+def test_classification_shows_what_pruning_would_lower():
+    req = Requirement("foo>=1.0,<3")
+    cases = [
+        (["2.0"], [], "2.0"),
+        (["2.0"], ["2.0"], "2.0"),
+        (["2.10"], ["2.9"], "2.10"),
+        (["2.9"], ["2.10"], "2.10 -> 2.9 (downgrade)"),
+        (["2.0", "1.0"], ["2.0"], "2.0 -> 1.0, 2.0 (downgrade)"),
+        (["1.0"], ["1.0", "2.0"], "1.0, 2.0 -> 1.0 (downgrade)"),
+    ]
+    for resolved, installed, value in cases:
+        result = classify(
+            req, [Version(v) for v in resolved], [Version(v) for v in installed]
+        )
+        assert result == Result("prune", value)
+    kept = classify(req, [Version("0.9")], [Version("2.0")])
+    assert kept == Result("keep", "0.9")
 
 
 SPELLINGS = [
