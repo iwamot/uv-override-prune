@@ -18,7 +18,7 @@ class Result:
     """The classification verdict for a single override/constraint entry."""
 
     status: str  # "prune" | "keep" | "skip" | "error"
-    value: str  # resolved version, "(unused)", "(non-lower-bound)", or error tag
+    value: str  # resolved version, "(unused)", "(scoped)", or error tag
 
 
 def is_scoped(entry: str) -> bool:
@@ -30,10 +30,13 @@ def is_scoped(entry: str) -> bool:
     return entry.startswith("{")
 
 
-def is_pure_lower_bound(req: Requirement) -> bool:
-    """True if the specifier uses only '>=' and/or '>' operators."""
+def is_supported(req: Requirement) -> bool:
+    """True if the specifier only limits the versions from below or above.
+
+    `!=` punches a hole in the range instead, and `===` compares text.
+    """
     ops = {spec.operator for spec in req.specifier}
-    return bool(ops) and ops <= {">=", ">"}
+    return bool(ops) and ops <= {">=", ">", "<=", "<", "==", "~="}
 
 
 def is_same_requirement(raw: str, req: Requirement) -> bool:
@@ -70,7 +73,11 @@ def duplicate_indexes(entries: Sequence[str]) -> frozenset[int]:
     return frozenset(out)
 
 
-def classify(req: Requirement, resolved: Sequence[Version]) -> Result:
+def classify(
+    req: Requirement,
+    resolved: Sequence[Version],
+    installed: Sequence[Version] = (),
+) -> Result:
     """Decide redundant/needed status given a Requirement and resolved Versions.
 
     `resolved` is empty when the package is not present in the resolution
@@ -79,6 +86,9 @@ def classify(req: Requirement, resolved: Sequence[Version]) -> Result:
     and locked a different version per fork; the entry is redundant only
     if every fork satisfies it, and the value lists the versions that
     decided the verdict.
+
+    `installed` is what the project locks now. When removing the entry
+    would lower it, the value shows both sides.
     """
     if not resolved:
         return Result(status="prune", value="(unused)")
@@ -87,7 +97,10 @@ def classify(req: Requirement, resolved: Sequence[Version]) -> Result:
     ]
     if unsatisfied:
         return Result(status="keep", value=_join_versions(unsatisfied))
-    return Result(status="prune", value=_join_versions(resolved))
+    value = _join_versions(resolved)
+    if installed and (min(resolved) < min(installed) or max(resolved) < max(installed)):
+        value = f"{_join_versions(installed)} -> {value} (downgrade)"
+    return Result(status="prune", value=value)
 
 
 def _join_versions(versions: Sequence[Version]) -> str:
