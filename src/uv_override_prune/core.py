@@ -102,13 +102,16 @@ def _run_uv_lock(project_dir: Path) -> bool:
     uv_bin = shutil.which("uv")
     if uv_bin is None:
         return False
-    completed = subprocess.run(  # noqa: S603
-        [uv_bin, "lock", "--project", str(project_dir), "--no-progress"],
-        capture_output=True,
-        text=True,
-        timeout=180,
-        check=False,
-    )
+    try:
+        completed = subprocess.run(  # noqa: S603
+            [uv_bin, "lock", "--project", str(project_dir), "--no-progress"],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return False
     return completed.returncode == 0
 
 
