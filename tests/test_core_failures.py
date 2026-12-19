@@ -1,11 +1,12 @@
 """What an audit reports when `uv lock` or a metadata download fails.
 
 The audit's subprocess and network calls are answered from fixtures, and
-each run fails exactly one of them, at every position and in every way its
-boundary lists. Every call in the scenario bears on a verdict, so whatever
-fails, the audit must not raise, no entry may come out as anything but its
-verdict without failures or an error, and the exit code must say the audit
-is incomplete.
+each run fails one of them, at every position and in every way its boundary
+lists; when that failure brings about calls the audit would not otherwise
+make, a run also fails each of those. Every call in the scenario bears on a
+verdict, so whatever fails, the audit must not raise, no entry may come out
+as anything but its verdict without failures or an error, each failed lock
+fails one verdict, and the exit code must say the audit is incomplete.
 """
 
 import subprocess
@@ -94,6 +95,7 @@ def test_a_failed_lock_or_download_only_ever_turns_a_verdict_into_an_error(
         lambda: audit(tmp_path / "pyproject.toml"),
         [LOCK, DOWNLOAD],
         before=fetch.fetch_metadata.cache_clear,
+        second_failures=True,
     )
 
     assert isinstance(happy.result, AuditReport)
@@ -108,9 +110,15 @@ def test_a_failed_lock_or_download_only_ever_turns_a_verdict_into_an_error(
                 expected.result,
                 Result("error", entry.result.value),
             ), (str(case), entry)
-        if case.failed_call is not None and case.failed_call.boundary is LOCK:
+        locks = [
+            call
+            for call in (case.failed_call, case.then_call)
+            if call is not None and call.boundary is LOCK
+        ]
+        if locks:
+            # Each failed lock fails its own verdict, and nothing else.
             assert [e.result for e in report.errors()] == [
                 Result("error", "lock failed")
-            ], (str(case), report)
+            ] * len(locks), (str(case), report)
         assert report.exit_code(fixed=False) == 2, str(case)
         assert report.exit_code(fixed=True) == 2, str(case)
