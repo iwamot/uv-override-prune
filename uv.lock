@@ -6,6 +6,9 @@ requires-python = ">=3.11"
 exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for backwards compatibility when using relative exclude-newer values.
 exclude-newer-span = "P1D"
 
+[options.exclude-newer-package]
+footfault = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+
 [[package]]
 name = "colorama"
 version = "0.4.6"
@@ -142,6 +145,15 @@ wheels = [
 ]
 
 [[package]]
+name = "footfault"
+version = "0.1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/55/60/8576e3f39a50b76641d12737e9980fed7017186f2d522925a8750168fb51/footfault-0.1.0.tar.gz", hash = "sha256:ea0aa03bccb484e971ad82fbfa28fe2a1b3abbbfceddc9eddb0463a765449a8a", size = 9790, upload-time = "2026-12-19T06:07:46.895Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/fa/9d/1d763a82aa513d9b06f386b9bf24750ae886077ef3a1674f931eadf2c33c/footfault-0.1.0-py3-none-any.whl", hash = "sha256:d999cd185ca0c79b23514d47bc1fab62d65d2fdb7331c13599422c06f2affc09", size = 7743, upload-time = "2026-12-19T06:07:45.706Z" },
+]
+
+[[package]]
 name = "iniconfig"
 version = "2.3.1"
 source = { registry = "https://pypi.org/simple" }
@@ -250,6 +262,7 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "footfault" },
     { name = "pip-licenses" },
     { name = "pytest" },
     { name = "pytest-cov" },
@@ -263,6 +276,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "footfault", specifier = "==0.1.0" },
     { name = "pip-licenses", specifier = "==6.0.2" },
     { name = "pytest", specifier = "==9.2.0" },
     { name = "pytest-cov", specifier = "==7.1.0" },
