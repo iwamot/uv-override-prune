@@ -109,16 +109,12 @@ def test_a_failed_lock_or_download_only_ever_turns_a_verdict_into_an_error(
             assert entry.result in (
                 expected.result,
                 Result("error", entry.result.value),
-            ), (str(case), entry)
-        locks = [
-            call
-            for call in (case.failed_call, case.then_call)
-            if call is not None and call.boundary is LOCK
-        ]
+            ), (case, entry)
+        locks = [call for call in case.calls if call.failure and call.boundary is LOCK]
         if locks:
             # Each failed lock fails its own verdict, and nothing else.
             assert [e.result for e in report.errors()] == [
                 Result("error", "lock failed")
-            ] * len(locks), (str(case), report)
-        assert report.exit_code(fixed=False) == 2, str(case)
-        assert report.exit_code(fixed=True) == 2, str(case)
+            ] * len(locks), (case, report)
+        assert report.exit_code(fixed=False) == 2, case
+        assert report.exit_code(fixed=True) == 2, case
