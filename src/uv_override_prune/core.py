@@ -4,6 +4,7 @@ Wires the pure logic in `analyze` and `rewrite` to actual file I/O
 and the `uv lock` subprocess for the CLI.
 """
 
+import os
 import shutil
 import subprocess
 import tempfile
@@ -333,8 +334,20 @@ def apply_fix(
     """Remove the given entries from pyproject.toml in place.
 
     Comments and formatting on untouched lines are preserved by tomlkit.
+    The new text is written beside the file and then put in its place, so
+    a write that stops partway, as on a full disk, leaves the file as it
+    was.
     """
     path = Path(pyproject_path).resolve()
     doc = tomlkit.parse(path.read_text())
     remove_entries(doc, by_section)
-    path.write_text(tomlkit.dumps(doc))
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    os.close(fd)
+    written = Path(name)
+    try:
+        written.write_text(tomlkit.dumps(doc))
+        shutil.copymode(path, written)
+        written.replace(path)
+    except BaseException:
+        written.unlink(missing_ok=True)
+        raise
