@@ -79,10 +79,10 @@ def test_a_failed_fix_leaves_pyproject_whole():
         checked = 0
         for case in runs:
             checked += 1
-            failed = [call.boundary.name for call in case.calls if call.failure]
+            failed = [call.boundary.name for call in case.failed_calls]
             assert (case.result is not None) == bool(failed), case
             error = case.result
-            assert not isinstance(error, OSError) or error.errno == errno.ENOSPC, case
+            assert error is None or error.errno == errno.ENOSPC, case
             assert path.read_text() in (ORIGINAL, PRUNED), case
             assert stat.S_IMODE(path.stat().st_mode) == MODE, case
             if "unlink" not in failed:
