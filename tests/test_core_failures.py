@@ -108,7 +108,7 @@ def test_a_failed_lock_or_download_only_ever_turns_a_verdict_into_an_error(
                 expected.result,
                 Result("error", entry.result.value),
             ), (case, entry)
-        locks = [call for call in case.failed_calls if call.boundary is LOCK]
+        locks = case.failed(LOCK)
         if locks:
             # Each failed lock fails its own verdict, and nothing else.
             assert [e.result for e in report.errors()] == [

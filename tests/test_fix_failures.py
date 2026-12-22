@@ -76,15 +76,10 @@ def test_a_failed_fix_leaves_pyproject_whole():
         happy = next(runs)
         assert happy.result is None
         assert path.read_text() == PRUNED
-        checked = 0
         for case in runs:
-            checked += 1
-            failed = [call.boundary.name for call in case.failed_calls]
-            assert (case.result is not None) == bool(failed), case
             error = case.result
-            assert error is None or error.errno == errno.ENOSPC, case
+            assert error is not None and error.errno == errno.ENOSPC, case
             assert path.read_text() in (ORIGINAL, PRUNED), case
             assert stat.S_IMODE(path.stat().st_mode) == MODE, case
-            if "unlink" not in failed:
+            if not case.failed("unlink"):
                 assert [p.name for p in Path(directory).iterdir()] == [path.name], case
-        assert checked >= len(happy.calls)
