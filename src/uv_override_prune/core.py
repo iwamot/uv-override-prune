@@ -225,14 +225,18 @@ def evaluate_entry(
         targets.base_dir,
     )
 
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_path = Path(tmp)
-        (tmp_path / "pyproject.toml").write_text(modified_text)
-        if targets.lock_text is not None:
-            (tmp_path / "uv.lock").write_text(targets.lock_text)
-        if not _run_uv_lock(tmp_path):
-            return Result(status="error", value="lock failed")
-        lock_doc = tomlkit.parse((tmp_path / "uv.lock").read_text())
+    try:
+        # A copy that cannot be removed says nothing about the entry.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            tmp_path = Path(tmp)
+            (tmp_path / "pyproject.toml").write_text(modified_text)
+            if targets.lock_text is not None:
+                (tmp_path / "uv.lock").write_text(targets.lock_text)
+            if not _run_uv_lock(tmp_path):
+                return Result(status="error", value="lock failed")
+            lock_doc = tomlkit.parse((tmp_path / "uv.lock").read_text())
+    except OSError as e:
+        return Result(status="error", value=f"(temporary copy failed: {e.strerror})")
 
     resolved = find_resolved_versions(lock_doc, req.name)
     installed = find_resolved_versions(targets.lock_doc, req.name)
