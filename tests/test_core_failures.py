@@ -1,4 +1,5 @@
-"""What an audit reports when `uv lock` or a metadata download fails.
+"""What an audit reports when `uv lock`, a metadata download or a file
+operation fails.
 
 The audit's subprocess and network calls are answered from fixtures, and
 each run fails one of them, at every position and in every way its boundary
@@ -9,7 +10,11 @@ as anything but its verdict without failures or an error, each failed lock
 fails one verdict, and the exit code must say the audit is incomplete.
 """
 
+import errno
+import os
+import shutil
 import subprocess
+import tempfile
 from email.message import Message
 from http.client import IncompleteRead
 from io import BytesIO
@@ -50,7 +55,7 @@ PROJECT = {
 
 def lock(args: list[str], **_: object) -> subprocess.CompletedProcess[str]:
     project = Path(args[args.index("--project") + 1])
-    (project / "uv.lock").write_text((FIXTURES / "uv.lock").read_text())
+    shutil.copyfile(FIXTURES / "uv.lock", project / "uv.lock")
     return subprocess.CompletedProcess(args, 0, "", "")
 
 
@@ -116,3 +121,66 @@ def test_a_failed_lock_or_download_only_ever_turns_a_verdict_into_an_error(
             ] * len(locks), (case, report)
         assert report.exit_code(fixed=False) == 2, case
         assert report.exit_code(fixed=True) == 2, case
+
+
+def no_space() -> OSError:
+    return OSError(errno.ENOSPC, "No space left on device")
+
+
+def in_temporary_copy(path: Path, *_: object, **__: object) -> bool:
+    return path.parent.parent == Path(tempfile.gettempdir())
+
+
+# What the audit does to the copy of the project that it locks. The files of
+# the project itself are read before any entry is evaluated.
+COPY = [
+    Boundary(tempfile, "mkdtemp", failures=[raises(no_space)]),
+    Boundary(Path, "write_text", failures=[raises(no_space)]),
+    Boundary(Path, "read_text", failures=[raises(no_space, when=in_temporary_copy)]),
+]
+REMOVE = Boundary(os, "rmdir", failures=[raises(no_space)])
+
+
+def test_a_failed_file_operation_costs_at_most_the_verdict_of_its_entry(
+    tmp_path, monkeypatch
+):
+    project = tmp_path / "project"
+    copies = tmp_path / "copies"
+    project.mkdir()
+    copies.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(copies))
+    (project / "pyproject.toml").write_text(tomlkit.dumps(PROJECT))
+    (project / "uv.lock").write_text((FIXTURES / "uv.lock").read_text())
+    answered = [
+        Boundary(subprocess, "run", answer=lock),
+        Boundary(fetch, "urlopen", answer=download),
+    ]
+
+    happy, *failed = cases(
+        lambda: audit(project / "pyproject.toml"),
+        [*COPY, REMOVE, *answered],
+        before=fetch.fetch_metadata.cache_clear,
+        second_failures=True,
+    )
+
+    assert happy.result.errors() == []
+    assert {call.boundary for case in failed for call in case.failed_calls} == {
+        *COPY,
+        REMOVE,
+    }
+    for case in failed:
+        report = case.result
+        lost = [
+            (entry, expected)
+            for entry, expected in zip(
+                report.entries, happy.result.entries, strict=True
+            )
+            if entry != expected
+        ]
+        # A copy that is left behind changes no verdict.
+        costly = [call for call in case.failed_calls if call.boundary is not REMOVE]
+        assert len(lost) == len(costly), case
+        for entry, _ in lost:
+            assert entry.status == "error", case
+            assert "No space left on device" in entry.result.value, case
+        assert (report.exit_code(fixed=False) == 2) == bool(costly), case

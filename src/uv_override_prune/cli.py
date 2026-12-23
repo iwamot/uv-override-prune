@@ -81,6 +81,9 @@ def main() -> int:
     except ParseError as e:
         print(f"error: malformed pyproject.toml: {e}", file=sys.stderr)
         return 2
+    except (OSError, UnicodeDecodeError) as e:
+        print(f"error: cannot read pyproject.toml or uv.lock: {e}", file=sys.stderr)
+        return 2
     has_entries = any(items for _, items in targets.sections)
     if has_entries and shutil.which("uv") is None:
         print("error: uv not found on PATH", file=sys.stderr)
@@ -113,7 +116,11 @@ def main() -> int:
     if not prunable:
         print("No prunable entries found.")
     elif fixed:
-        apply_fix(pyproject_path, report.by_section())
+        try:
+            apply_fix(pyproject_path, report.by_section())
+        except OSError as e:
+            print(f"error: cannot prune {display_path}: {e}", file=sys.stderr)
+            return 2
         n = len(prunable)
         word = "entry" if n == 1 else "entries"
         print(f"Pruned {n} {word} from {display_path}.")
