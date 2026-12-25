@@ -14,7 +14,7 @@ import stat
 import tempfile
 from pathlib import Path
 
-from footfault import Boundary, Failure, cases, raises
+from footfault import Boundary, Case, Failure, cases, check, only_when, raises
 
 from uv_override_prune.core import apply_fix
 
@@ -76,10 +76,27 @@ def test_a_failed_fix_leaves_pyproject_whole():
         happy = next(runs)
         assert happy.result is None
         assert path.read_text() == PRUNED
-        for case in runs:
+
+        def the_fix_raises_what_failed(case: Case[OSError | None]):
             error = case.result
-            assert error is not None and error.errno == errno.ENOSPC, case
-            assert path.read_text() in (ORIGINAL, PRUNED), case
-            assert stat.S_IMODE(path.stat().st_mode) == MODE, case
-            if not case.failed("unlink"):
-                assert [p.name for p in Path(directory).iterdir()] == [path.name], case
+            assert error is not None and error.errno == errno.ENOSPC
+
+        def pyproject_is_either_as_it_was_or_pruned(case: Case[OSError | None]):
+            assert path.read_text() in (ORIGINAL, PRUNED)
+
+        def pyproject_keeps_its_permissions(case: Case[OSError | None]):
+            assert stat.S_IMODE(path.stat().st_mode) == MODE
+
+        def nothing_else_is_left_unless_removing_the_leftover_failed(
+            case: Case[OSError | None],
+        ):
+            only_when(not case.failed("unlink"))
+            assert [p.name for p in Path(directory).iterdir()] == [path.name]
+
+        check(
+            runs,
+            the_fix_raises_what_failed,
+            pyproject_is_either_as_it_was_or_pruned,
+            pyproject_keeps_its_permissions,
+            nothing_else_is_left_unless_removing_the_leftover_failed,
+        )

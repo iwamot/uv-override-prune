@@ -22,11 +22,11 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 
 import tomlkit
-from footfault import Boundary, cases, raises, returns
+from footfault import Boundary, Call, Case, cases, check, only_when, raises, returns
 
 from uv_override_prune import fetch
 from uv_override_prune.analyze import Result
-from uv_override_prune.core import audit
+from uv_override_prune.core import AuditReport, EntryResult, audit
 
 FIXTURES = Path(__file__).parent / "fixtures" / "requests"
 
@@ -106,21 +106,38 @@ def test_a_failed_lock_or_download_only_ever_turns_a_verdict_into_an_error(
     # The scenario reaches both boundaries and more than one verdict.
     assert {call.boundary for call in happy.calls} == {LOCK, DOWNLOAD}
     assert {e.status for e in happy.result.entries} == {"prune", "keep"}
-    for case in failed:
-        report = case.result
-        for entry, expected in zip(report.entries, happy.result.entries, strict=True):
+
+    def no_entry_comes_out_as_anything_but_its_verdict_or_an_error(
+        case: Case[AuditReport],
+    ):
+        for entry, expected in zip(
+            case.result.entries, happy.result.entries, strict=True
+        ):
             assert entry.result in (
                 expected.result,
                 Result("error", entry.result.value),
-            ), (case, entry)
+            ), entry
+
+    def each_failed_lock_fails_its_own_verdict_and_nothing_else(
+        case: Case[AuditReport],
+    ):
+        report = case.result
         locks = case.failed(LOCK)
-        if locks:
-            # Each failed lock fails its own verdict, and nothing else.
-            assert [e.result for e in report.errors()] == [
-                Result("error", "lock failed")
-            ] * len(locks), (case, report)
-        assert report.exit_code(fixed=False) == 2, case
-        assert report.exit_code(fixed=True) == 2, case
+        only_when(bool(locks))
+        assert [e.result for e in report.errors()] == [
+            Result("error", "lock failed")
+        ] * len(locks), report
+
+    def the_exit_code_says_the_audit_is_incomplete(case: Case[AuditReport]):
+        assert case.result.exit_code(fixed=False) == 2
+        assert case.result.exit_code(fixed=True) == 2
+
+    check(
+        failed,
+        no_entry_comes_out_as_anything_but_its_verdict_or_an_error,
+        each_failed_lock_fails_its_own_verdict_and_nothing_else,
+        the_exit_code_says_the_audit_is_incomplete,
+    )
 
 
 def no_space() -> OSError:
@@ -168,19 +185,38 @@ def test_a_failed_file_operation_costs_at_most_the_verdict_of_its_entry(
         *COPY,
         REMOVE,
     }
-    for case in failed:
-        report = case.result
-        lost = [
-            (entry, expected)
+
+    def lost(case: Case[AuditReport]) -> list[EntryResult]:
+        return [
+            entry
             for entry, expected in zip(
-                report.entries, happy.result.entries, strict=True
+                case.result.entries, happy.result.entries, strict=True
             )
             if entry != expected
         ]
-        # A copy that is left behind changes no verdict.
-        costly = [call for call in case.failed_calls if call.boundary is not REMOVE]
-        assert len(lost) == len(costly), case
-        for entry, _ in lost:
-            assert entry.status == "error", case
-            assert "No space left on device" in entry.result.value, case
-        assert (report.exit_code(fixed=False) == 2) == bool(costly), case
+
+    # A copy that is left behind changes no verdict.
+    def costly(case: Case[AuditReport]) -> list[Call]:
+        return [call for call in case.failed_calls if call.boundary is not REMOVE]
+
+    def each_failed_file_operation_but_a_removal_costs_one_verdict(
+        case: Case[AuditReport],
+    ):
+        assert len(lost(case)) == len(costly(case))
+
+    def a_lost_verdict_is_an_error_that_tells_what_failed(case: Case[AuditReport]):
+        for entry in lost(case):
+            assert entry.status == "error"
+            assert "No space left on device" in entry.result.value
+
+    def the_exit_code_says_the_audit_is_incomplete_only_when_a_verdict_is_lost(
+        case: Case[AuditReport],
+    ):
+        assert (case.result.exit_code(fixed=False) == 2) == bool(costly(case))
+
+    check(
+        failed,
+        each_failed_file_operation_but_a_removal_costs_one_verdict,
+        a_lost_verdict_is_an_error_that_tells_what_failed,
+        the_exit_code_says_the_audit_is_incomplete_only_when_a_verdict_is_lost,
+    )

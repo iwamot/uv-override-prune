@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
-from footfault import Boundary, cases, raises
+from footfault import Boundary, Case, cases, check, raises
 
 from uv_override_prune.cli import main
 
@@ -56,11 +56,17 @@ def test_a_failed_read_or_fix_is_told_and_ends_with_2(tmp_path, monkeypatch, cap
     )
 
     assert happy.result == (0, "")
-    for case in failed:
-        code, told = case.result
-        assert code == 2, case
-        assert told.startswith("error: "), case
-        assert "No space left on device" in told, case
+
+    def the_command_ends_with_2(case: Case[tuple[int, str]]):
+        code, _ = case.result
+        assert code == 2
+
+    def the_failure_is_told_on_stderr(case: Case[tuple[int, str]]):
+        _, told = case.result
+        assert told.startswith("error: ")
+        assert "No space left on device" in told
+
+    check(failed, the_command_ends_with_2, the_failure_is_told_on_stderr)
 
 
 @pytest.mark.parametrize("name", ["pyproject.toml", "uv.lock"])
