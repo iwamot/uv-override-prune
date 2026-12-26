@@ -1,4 +1,5 @@
-"""How the command ends when it cannot read or write the project's files.
+"""How the command ends when it cannot read or write the project's files,
+or cannot make out what it read.
 
 Exit code 1 says that prunable entries were found, and it is also what Python
 ends with after a traceback. Whatever fails, the command must say so on stderr
@@ -81,3 +82,35 @@ def test_a_file_that_is_not_utf8_is_told_and_ends_with_2(
 
     assert main() == 2
     assert capsys.readouterr().err.startswith("error: ")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[tool.uv\n",
+        "[tool.uv]\noverride-dependencies = [\n",
+        "[tool.uv]\noverride-dependencies = []\noverride-dependencies = []\n",
+        "[tool.uv]\n[tool.uv]\n",
+        "tool.uv.x = 1\n[tool.uv]\n",
+    ],
+    ids=[
+        "a table left open",
+        "a list left open",
+        "a key given twice",
+        "a table given twice",
+        "a table given again after its key",
+    ],
+)
+def test_a_pyproject_that_is_not_toml_is_told_and_ends_with_2(
+    text, tmp_path, monkeypatch, capsys
+):
+    path = tmp_path / "pyproject.toml"
+    path.write_text(text)
+    monkeypatch.setattr(sys, "argv", ["uv-override-prune", str(path), "--fix"])
+
+    assert main() == 2
+    told = capsys.readouterr()
+    assert told.err.startswith("error: malformed pyproject.toml: ")
+    assert " at line " in told.err
+    assert told.out == ""
+    assert path.read_text() == text
