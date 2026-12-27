@@ -24,33 +24,49 @@ version = "0.1.0"
 
 [tool.uv]
 # Kept with the entries.
-override-dependencies = ["urllib3>=2.1", "idna>=3"]
+override-dependencies = [
+    "urllib3>=2.1", # needed
+    "idna>=3",
+    { package = { name = "httpx" }, dependencies = ["idna>=3"] },
+]
+constraint-dependencies = ["idna>=3", "certifi>=2", "anyio>=4", "certifi>=2"]
 """
-PRUNED = ORIGINAL.replace(', "idna>=3"', "")
+PRUNABLE = {
+    "override-dependencies": ["idna>=3"],
+    "constraint-dependencies": ["certifi>=2", "anyio>=4"],
+}
+# One copy goes for each time an entry is given.
+PRUNED = ORIGINAL.replace('    "idna>=3",\n', "").replace(
+    ', "certifi>=2", "anyio>=4"', ""
+)
 MODE = 0o640
+
+UNREADABLE = OSError(errno.EIO, "Input/output error")
+NO_SPACE = OSError(errno.ENOSPC, "No space left on device")
+# Not an `Exception`, as when a signal ends the program.
+STOPPED = SystemExit(143)
 
 
 def half_written(path: Path, data: str, *_: object, **__: object) -> None:
     with path.open("w") as file:
         file.write(data[: len(data) // 2])
-    raise OSError(errno.ENOSPC, "No space left on device")
+    raise NO_SPACE
 
 
-UNREADABLE = Failure(OSError(errno.EIO, "Input/output error"))
-NO_SPACE = Failure(OSError(errno.ENOSPC, "No space left on device"))
 PATCHES = [
-    Patch(Path.read_text, failures=[UNREADABLE]),
-    Patch(tempfile.mkstemp, failures=[NO_SPACE]),
+    Patch(Path.read_text, failures=[Failure(UNREADABLE)]),
+    Patch(tempfile.mkstemp, failures=[Failure(NO_SPACE)]),
     Patch(
         Path.write_text,
         failures=[
-            NO_SPACE,
+            Failure(NO_SPACE),
+            Failure(STOPPED),
             Failure(half_written, label="half written, then no space left"),
         ],
     ),
-    Patch(shutil.copymode, failures=[NO_SPACE]),
-    Patch(Path.replace, failures=[NO_SPACE]),
-    Patch(Path.unlink, failures=[NO_SPACE]),
+    Patch(shutil.copymode, failures=[Failure(NO_SPACE)]),
+    Patch(Path.replace, failures=[Failure(NO_SPACE)]),
+    Patch(Path.unlink, failures=[Failure(NO_SPACE)]),
 ]
 
 
@@ -64,31 +80,27 @@ def test_a_failed_fix_leaves_pyproject_whole():
             path.write_text(ORIGINAL)
             path.chmod(MODE)
 
-        def fix() -> OSError | None:
-            try:
-                apply_fix(path, {"override-dependencies": ["idna>=3"]})
-            except OSError as error:
-                return error
-            return None
-
-        runs = run(fix, PATCHES, reset=[write_original])
-        happy = next(runs)
-        assert happy.return_value is None
+        runs = run(
+            apply_fix,
+            args=[path, PRUNABLE],
+            patches=PATCHES,
+            reset=[write_original],
+        )
+        next(runs)
         assert path.read_text() == PRUNED
         assert stat.S_IMODE(path.stat().st_mode) == MODE
 
-        def the_fix_raises_what_failed(result: Result[OSError | None]):
-            error = result.return_value
-            assert error is not None and error.errno in (errno.EIO, errno.ENOSPC)
+        def the_fix_raises_what_failed(result: Result[None]):
+            assert result.raised in (UNREADABLE, NO_SPACE, STOPPED)
 
-        def pyproject_is_as_it_was(result: Result[OSError | None]):
+        def pyproject_is_as_it_was(result: Result[None]):
             assert path.read_text() == ORIGINAL
 
-        def pyproject_keeps_its_permissions(result: Result[OSError | None]):
+        def pyproject_keeps_its_permissions(result: Result[None]):
             assert stat.S_IMODE(path.stat().st_mode) == MODE
 
         def nothing_else_is_left_unless_removing_the_leftover_failed(
-            result: Result[OSError | None],
+            result: Result[None],
         ):
             if not result.failed_calls(to=Path.unlink):
                 assert [p.name for p in Path(directory).iterdir()] == [path.name]
