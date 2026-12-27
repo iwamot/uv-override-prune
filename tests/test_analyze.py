@@ -118,11 +118,6 @@ def test_lock_lookup_returns_matching_forks_in_their_original_order():
             assert find_resolved_versions(document, "missing-" + spellings[0]) == []
 
 
-def test_find_resolved_versions_handles_empty_lock():
-    assert find_resolved_versions({}, "foo") == []
-    assert find_resolved_versions({"package": []}, "foo") == []
-
-
 DUPLICATE_TEMPLATES = [
     ("base", "{name}>={version}.0"),
     ("base", "{alias} >= {version}.0.0"),

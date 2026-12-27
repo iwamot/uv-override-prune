@@ -21,6 +21,7 @@ from io import BytesIO
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 
+import pytest
 import tomlkit
 from footfault import Call, Failure, Patch, Result, check, run
 
@@ -137,6 +138,29 @@ def test_a_failed_lock_or_download_only_ever_turns_a_verdict_into_an_error(
         each_failed_lock_fails_its_own_verdict_and_nothing_else,
         the_exit_code_says_the_audit_is_incomplete,
     )
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_metadata_the_index_does_not_serve_leaves_the_entry_skipped(
+    status, tmp_path, monkeypatch
+):
+    def refuse(url: str, **_: object) -> BytesIO:
+        raise HTTPError(url, status, "", Message(), None)
+
+    monkeypatch.setattr(subprocess, "run", lock)
+    monkeypatch.setattr(fetch, "urlopen", refuse)
+    fetch.fetch_metadata.cache_clear()
+    (tmp_path / "pyproject.toml").write_text(tomlkit.dumps(PROJECT))
+    (tmp_path / "uv.lock").write_text((FIXTURES / "uv.lock").read_text())
+
+    report = audit(tmp_path / "pyproject.toml")
+
+    skipped = {e.entry: e.result.value for e in report.entries if e.status == "skip"}
+    assert skipped == dict.fromkeys(
+        ("urllib3>=2.1,<2.999", "urllib3~=2.1", "certifi<9999"),
+        "(no metadata: requests)",
+    )
+    assert report.errors() == []
 
 
 NO_SPACE = Failure(OSError(errno.ENOSPC, "No space left on device"))
