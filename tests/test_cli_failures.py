@@ -13,7 +13,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
-from footfault import Boundary, Case, cases, check, raises
+from footfault import Failure, Patch, Result, check, run
 
 from uv_override_prune.cli import main
 
@@ -26,46 +26,47 @@ override-dependencies = [
 """
 
 
-def no_space() -> OSError:
-    return OSError(errno.ENOSPC, "No space left on device")
-
-
-ANY_CALL = [raises(no_space)]
+UNREADABLE = Failure(OSError(errno.EIO, "Input/output error"))
+NO_SPACE = Failure(OSError(errno.ENOSPC, "No space left on device"))
 
 
 def test_a_failed_read_or_fix_is_told_and_ends_with_2(tmp_path, monkeypatch, capsys):
     path = tmp_path / "pyproject.toml"
     monkeypatch.setattr(sys, "argv", ["uv-override-prune", str(path), "--fix"])
 
-    def run() -> tuple[int, str]:
+    def fix() -> tuple[int, str]:
         return main(), capsys.readouterr().err
 
-    def before() -> None:
+    def write_project() -> None:
         path.write_text(PROJECT)
         (tmp_path / "uv.lock").write_text("version = 1\n")
 
-    happy, *failed = cases(
-        run,
+    happy, *failed = run(
+        fix,
         [
-            Boundary(Path, "read_text", failures=ANY_CALL),
-            Boundary(tempfile, "mkstemp", failures=ANY_CALL),
-            Boundary(Path, "write_text", failures=ANY_CALL),
-            Boundary(shutil, "copymode", failures=ANY_CALL),
-            Boundary(Path, "replace", failures=ANY_CALL),
+            Patch(Path.read_text, failures=[UNREADABLE]),
+            Patch(tempfile.mkstemp, failures=[NO_SPACE]),
+            Patch(Path.write_text, failures=[NO_SPACE]),
+            Patch(shutil.copymode, failures=[NO_SPACE]),
+            Patch(Path.replace, failures=[NO_SPACE]),
         ],
-        before=before,
+        reset=[write_project],
     )
 
-    assert happy.result == (0, "")
+    assert happy.return_value == (0, "")
 
-    def the_command_ends_with_2(case: Case[tuple[int, str]]):
-        code, _ = case.result
+    def the_command_ends_with_2(result: Result[tuple[int, str]]):
+        code, _ = result.return_value
         assert code == 2
 
-    def the_failure_is_told_on_stderr(case: Case[tuple[int, str]]):
-        _, told = case.result
+    def the_failure_is_told_on_stderr(result: Result[tuple[int, str]]):
+        _, told = result.return_value
         assert told.startswith("error: ")
-        assert "No space left on device" in told
+        reasons = {
+            UNREADABLE: "Input/output error",
+            NO_SPACE: "No space left on device",
+        }
+        assert all(reasons[failure] in told for failure in result.failures())
 
     check(failed, the_command_ends_with_2, the_failure_is_told_on_stderr)
 

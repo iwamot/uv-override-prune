@@ -3,7 +3,7 @@ name = "uv-override-prune"
 dynamic = ["version"]
 description = "Detect redundant override-dependencies / constraint-dependencies in uv projects"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 license = "MIT"
 authors = [{ name = "Takashi Iwamoto" }]
 keywords = ["uv", "override", "dependencies", "audit", "prune"]
@@ -12,7 +12,6 @@ classifiers = [
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
@@ -39,7 +38,7 @@ Issues = "https://github.com/iwamot/uv-override-prune/issues"
 # unlike a dev extra — is not published in the wheel metadata.
 [dependency-groups]
 dev = [
-    "footfault==0.16.0",
+    "footfault==0.17.0",
     "pip-licenses==6.0.2",
     "pytest==9.2.0",
     "pytest-cov==7.1.0",
