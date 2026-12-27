@@ -5,7 +5,7 @@ from enumeration import sequences
 from packaging.requirements import Requirement
 from packaging.version import Version
 
-from uv_override_prune.analyze import (
+from uv_override_prune.analyze_logic import (
     Result,
     _join_versions,
     classify,

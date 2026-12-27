@@ -6,18 +6,22 @@ import tomlkit
 from enumeration import sequences
 from packaging.version import Version
 
-from uv_override_prune.rewrite import (
+from uv_override_prune.rewrite_logic import (
+    _absolute,
     _get_table,
     dynamic_build_fields,
     get_uv_array,
+    pin_dynamic_version,
     prepare_modified_text,
+    remove_entries,
+    rewrite_paths,
 )
 
 # Text that TOML has to quote or escape, and text outside ASCII.
 DESCRIPTIONS = ["", 'say "hi" \\ bye', "日本語\nnext line"]
 
 
-def test_lock_input_preserves_path_targets_and_other_metadata():
+def test_rewriting_paths_keeps_their_targets_and_everything_else():
     # Path lists matter only where a table holds them, so the other layouts
     # take one list.
     structures = [
@@ -117,16 +121,11 @@ def check_path_targets_and_other_metadata(
             [spellings[i][1] for i in members],
             spellings[readme][1],
             readme_form,
-            [],
+            ["foo>=1.0"],
         )
-        result = prepare_modified_text(
-            original, "override-dependencies", "foo>=1.0", base
-        )
+        result = rewrite_paths(original, base)
         assert tomlkit.parse(result) == expected
-        assert (
-            prepare_modified_text(result, "override-dependencies", "foo>=1.0", base)
-            == result
-        )
+        assert rewrite_paths(result, base) == result
 
 
 REMOVAL_TEMPLATES = [
@@ -222,7 +221,7 @@ DYNAMIC_FIELDS = [
 ]
 
 
-def test_lock_input_has_static_version_without_changing_other_metadata():
+def test_pinning_the_version_changes_nothing_but_a_dynamic_version():
     field_lists = [
         list(fields)
         for length in range(3)
@@ -246,12 +245,15 @@ def check_static_version_without_changing_other_metadata(
 ):
     original: dict[str, object] = {
         "tool": {
-            "uv": {"override-dependencies": ["remove>=1.0"]},
+            "uv": {"override-dependencies": ["foo>=1.0"]},
             "other": {"note": note},
         }
     }
     expected: dict[str, object] = {
-        "tool": {"uv": {"override-dependencies": []}, "other": {"note": note}}
+        "tool": {
+            "uv": {"override-dependencies": ["foo>=1.0"]},
+            "other": {"note": note},
+        }
     }
     project: dict[str, object] = {"name": "demo"}
     expected_project = project.copy()
@@ -269,9 +271,7 @@ def check_static_version_without_changing_other_metadata(
         original["project"] = project
         expected["project"] = expected_project
 
-    result = prepare_modified_text(
-        tomlkit.dumps(original), "override-dependencies", "remove>=1.0", Path("/")
-    )
+    result = pin_dynamic_version(tomlkit.dumps(original))
     parsed = tomlkit.parse(result)
     if mode == "dynamic_version":
         metadata = parsed.get("project")
@@ -281,10 +281,65 @@ def check_static_version_without_changing_other_metadata(
         Version(version)
         expected_project["version"] = version
     assert parsed == expected
-    assert (
-        prepare_modified_text(result, "override-dependencies", "remove>=1.0", Path("/"))
-        == result
+    assert pin_dynamic_version(result) == result
+
+
+def test_lock_input_can_be_locked_in_a_directory_that_holds_nothing_else():
+    text = tomlkit.dumps(
+        {
+            "project": {"name": "demo", "dynamic": ["version"], "readme": "README.md"},
+            "tool": {"uv": {"override-dependencies": ["foo>=1.0", "bar"]}},
+        }
     )
+    prepared = prepare_modified_text(text, SECTIONS[0], "foo>=1.0", Path("/demo"))
+    document = tomlkit.parse(prepared)
+    project = document["project"]
+    assert isinstance(project, Mapping)
+    assert "dynamic" not in project
+    assert "version" in project
+    assert project["readme"] == "/demo/README.md"
+    assert document["tool"] == {"uv": {SECTIONS[0]: ["bar"]}}
+
+
+def test_a_path_is_anchored_at_the_directory_unless_it_is_absolute():
+    for steps in sequences(["a", "..", "b c", "."], 3):
+        path = "/".join(steps)
+        assert _absolute(f"/{path}", Path("/x/y/z")) == f"/{path}"
+        parts = ["x", "y", "z"]
+        for step in steps:
+            parts = parts[:-1] if step == ".." else [*parts, *([step] * (step != "."))]
+        assert _absolute(path, Path("/x/y/z")) == "/" + "/".join(parts)
+
+
+def test_removing_entries_leaves_the_rest_as_it_is_written():
+    entries = ["foo>=1.0", "Foo >= 1.0", "bar"]
+
+    def written(rows: list[list[str]]) -> str:
+        arrays = [
+            f"{section} = [\n"
+            + "".join(f'    "{entry}", # kept: {entry}\n' for entry in row)
+            + "]\n"
+            for section, row in zip(SECTIONS, rows, strict=True)
+        ]
+        return "# Settings.\n[tool.uv]\n" + "".join(arrays)
+
+    for rows in product(sequences(entries, 2), repeat=2):
+        for chosen in product((False, True), repeat=2):
+            removed = {
+                section: row[:1]
+                for section, row, taken in zip(SECTIONS, rows, chosen, strict=True)
+                if taken and row
+            }
+            # One copy goes for each time an entry is given.
+            left = [
+                row[len(removed.get(section, [])) :]
+                for section, row in zip(SECTIONS, rows, strict=True)
+            ]
+            result = remove_entries(written(list(rows)), removed)
+            assert tomlkit.parse(result) == tomlkit.parse(written(left))
+            assert result.startswith("# Settings.\n[tool.uv]\n")
+            for entry in left[0] + left[1]:
+                assert f"# kept: {entry}\n" in result
 
 
 def test_a_build_is_needed_only_for_the_dynamic_fields_that_resolution_reads():

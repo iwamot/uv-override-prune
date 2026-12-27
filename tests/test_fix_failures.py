@@ -16,7 +16,7 @@ from pathlib import Path
 
 from footfault import Failure, Patch, Result, check, run
 
-from uv_override_prune.core import apply_fix
+from uv_override_prune.audit_service import apply_fix
 
 ORIGINAL = """[project]
 name = "exp"

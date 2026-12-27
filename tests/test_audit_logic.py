@@ -3,13 +3,17 @@ from pathlib import Path
 
 import tomlkit
 from enumeration import sequences
+from packaging.specifiers import SpecifierSet
+from packaging.version import Version
 
-from uv_override_prune.analyze import Result
-from uv_override_prune.core import (
+from uv_override_prune.analyze_logic import Result
+from uv_override_prune.audit_logic import (
     AuditReport,
     AuditTargets,
     EntryResult,
     _entry_text,
+    find_targets,
+    judge_upper_bound,
 )
 
 SECTIONS = ["override-dependencies", "constraint-dependencies"]
@@ -115,3 +119,45 @@ def test_entries_are_shown_as_their_requirement_or_as_the_table_is_written():
         doc = tomlkit.parse(f"[tool.uv]\n{section} = [{listed}]\n")
         shown = [_entry_text(item) for item in doc["tool"]["uv"][section]]
         assert shown == [text for _, text in rows]
+
+
+def test_the_sections_a_project_has_are_found_with_their_entries_in_order():
+    rows = [["idna>=3", "not a valid req"], ["idna>=3"], []]
+    # None is a section the project does not have.
+    for overrides, constraints in product([None, *rows], repeat=2):
+        held = dict(zip(SECTIONS, (overrides, constraints), strict=True))
+        uv = {section: value for section, value in held.items() if value is not None}
+        text = tomlkit.dumps({"tool": {"uv": {"package": True, **uv}}})
+        for lock_text in (None, "version = 1"):
+            assert find_targets(text, Path("/demo"), lock_text) == AuditTargets(
+                text=text,
+                base_dir=Path("/demo"),
+                lock_text=lock_text,
+                sections=tuple(
+                    (section, tuple(value)) for section, value in uv.items()
+                ),
+            )
+    for text in ("", "[project]\nname = 'demo'\n", "[tool.other]\nx = 1\n"):
+        assert find_targets(text, Path("/demo"), None).sections == ()
+
+
+def test_an_upper_bound_holds_an_entry_unless_nothing_past_it_is_reachable():
+    beyond = [SpecifierSet(">=3")]
+    names = [[], ["requests"], ["requests", "botocore"]]
+    for resolved, failed, unavailable in product(
+        sequences([Version("2.0"), Version("1.10"), Version("1.9")], 3), names, names
+    ):
+        assert judge_upper_bound(resolved, [], failed, unavailable) is None
+        verdict = judge_upper_bound(resolved, beyond, failed, unavailable)
+        assert verdict is not None
+        # What could not be read is an error, whatever else is not known.
+        unknown = failed or unavailable
+        assert verdict.status == (
+            "error" if failed else "skip" if unavailable else "keep"
+        )
+        told = verdict.value.split(" (may")[0] if not unknown else verdict.value
+        if unknown:
+            assert told.endswith(f": {', '.join(unknown)})")
+        else:
+            ordered = [v for v in ("1.9", "1.10", "2.0") if Version(v) in resolved]
+            assert told == ", ".join(ordered)

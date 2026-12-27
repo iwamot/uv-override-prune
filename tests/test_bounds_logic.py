@@ -5,7 +5,7 @@ from enumeration import sequences
 from packaging.specifiers import Specifier, SpecifierSet
 from packaging.version import Version
 
-from uv_override_prune.bounds import (
+from uv_override_prune.bounds_logic import (
     Consumer,
     _beyond,
     _consumer,

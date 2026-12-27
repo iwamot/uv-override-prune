@@ -7,7 +7,7 @@ from urllib.error import HTTPError, URLError
 
 from footfault import Failure, Patch, Result, check, run
 
-from uv_override_prune import fetch
+from uv_override_prune import fetch_service
 
 URL = "https://files.example/demo.whl.metadata"
 
@@ -25,7 +25,7 @@ def refusal(status: int) -> Failure:
 
 NOT_SERVED = [refusal(status) for status in (401, 403, 404)]
 DOWNLOAD = Patch(
-    fetch.urlopen,
+    fetch_service.urlopen,
     fake=lambda url, **_: BytesIO("Name: demo\nAuthor: 日本語\n".encode()),
     failures=[
         *NOT_SERVED,
@@ -39,10 +39,10 @@ DOWNLOAD = Patch(
 
 def test_only_metadata_the_index_does_not_serve_is_taken_for_unavailable():
     runs = run(
-        fetch.fetch_metadata,
+        fetch_service.fetch_metadata,
         args=[URL],
         patches=[DOWNLOAD],
-        reset=[fetch.fetch_metadata.cache_clear],
+        reset=[fetch_service.fetch_metadata.cache_clear],
     )
 
     assert next(runs).return_value == "Name: demo\nAuthor: 日本語\n"

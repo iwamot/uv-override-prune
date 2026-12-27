@@ -1,7 +1,7 @@
 """CLI entry point for uv-override-prune.
 
-A thin wrapper around `core.load_targets`, `core.evaluate_section`, and
-`core.apply_fix` that handles argument parsing, streaming output, and
+A thin wrapper around `load_targets`, `evaluate_section` and `apply_fix` of
+`audit_service` that handles argument parsing, streaming output, and
 exit codes.
 """
 
@@ -14,13 +14,8 @@ from pathlib import Path
 from tomlkit.exceptions import ParseError
 
 from . import __version__
-from .core import (
-    AuditReport,
-    EntryResult,
-    apply_fix,
-    evaluate_section,
-    load_targets,
-)
+from .audit_logic import AuditReport, EntryResult
+from .audit_service import apply_fix, evaluate_section, load_targets
 
 _LABELS = {
     "prune": "[PRUNE]",

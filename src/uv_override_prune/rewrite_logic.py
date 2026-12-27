@@ -1,7 +1,7 @@
-"""Pure TOML document manipulation using tomlkit.
+"""Changes to the text of a pyproject.toml, using tomlkit.
 
-These helpers mutate or transform tomlkit documents in memory.
-They do not perform file I/O or run any subprocesses.
+Each takes the text and returns it changed. Comments and formatting on
+untouched lines are preserved.
 """
 
 from collections.abc import MutableMapping
@@ -13,7 +13,7 @@ from packaging.requirements import Requirement
 from tomlkit import TOMLDocument
 from tomlkit.items import Array, Table
 
-from .analyze import is_same_requirement
+from .analyze_logic import is_same_requirement
 
 
 def get_uv_array(doc: TOMLDocument, section_key: str) -> Array:
@@ -23,39 +23,37 @@ def get_uv_array(doc: TOMLDocument, section_key: str) -> Array:
     return cast(Array, uv[section_key])
 
 
-def rewrite_paths(doc: TOMLDocument, original_dir: Path) -> None:
+def rewrite_paths(text: str, original_dir: Path) -> str:
     """Rewrite relative paths to absolutes anchored at `original_dir`.
 
     Covers: [tool.uv.sources] path deps, [tool.uv.workspace] members,
     [project] readme. Build-backend-specific references (setuptools
     packages.find, hatch build config, etc.) are not rewritten and may
     still cause `uv lock` to fail for projects with [build-system].
-
-    Mutates `doc` in place.
     """
+    doc = tomlkit.parse(text)
     uv_cfg = _get_table(doc, "tool", "uv")
     if uv_cfg is not None:
         sources = _get_table(uv_cfg, "sources")
         if sources is not None:
             for val in sources.values():
-                if isinstance(val, MutableMapping) and "path" in val:
-                    _absolutize(val, "path", original_dir)
+                if isinstance(val, MutableMapping) and isinstance(val.get("path"), str):
+                    val["path"] = _absolute(val["path"], original_dir)
 
         workspace = _get_table(uv_cfg, "workspace")
         if workspace is not None and "members" in workspace:
             members = cast(Array, workspace["members"])
             for i, m in enumerate(list(members)):
-                p = Path(str(m))
-                if not p.is_absolute():
-                    members[i] = str((original_dir / p).resolve())
+                members[i] = _absolute(str(m), original_dir)
 
     project = _get_table(doc, "project")
     if project is not None:
         readme = project.get("readme")
         if isinstance(readme, str):
-            _absolutize(project, "readme", original_dir)
-        elif isinstance(readme, MutableMapping) and "file" in readme:
-            _absolutize(readme, "file", original_dir)
+            project["readme"] = _absolute(readme, original_dir)
+        elif isinstance(readme, MutableMapping) and isinstance(readme.get("file"), str):
+            readme["file"] = _absolute(readme["file"], original_dir)
+    return tomlkit.dumps(doc)
 
 
 PLACEHOLDER_VERSION = "0.0.0"
@@ -80,25 +78,25 @@ def dynamic_build_fields(doc: TOMLDocument) -> list[str]:
     return [f for f in BUILD_ONLY_FIELDS if f in dynamic]
 
 
-def pin_dynamic_version(doc: TOMLDocument) -> None:
+def pin_dynamic_version(text: str) -> str:
     """Replace a dynamic `[project] version` with a static placeholder.
 
     A dynamic version would make uv build the project like the fields in
     `BUILD_ONLY_FIELDS`, but unlike them it takes no part in resolving
     the dependencies, so any value will do.
-
-    Mutates `doc` in place.
     """
+    doc = tomlkit.parse(text)
     project = _get_table(doc, "project")
     if project is None or "dynamic" not in project:
-        return
+        return text
     dynamic = cast(Array, project["dynamic"])
     if "version" not in dynamic:
-        return
+        return text
     dynamic.remove("version")
     if not dynamic:
         del project["dynamic"]
     project["version"] = PLACEHOLDER_VERSION
+    return tomlkit.dumps(doc)
 
 
 def _get_table(
@@ -117,34 +115,21 @@ def _get_table(
     return cast(Table, current)
 
 
-def _absolutize(
-    container: MutableMapping[str, object],
-    key: str,
-    original_dir: Path,
-) -> None:
-    """Replace `container[key]` with its absolute form, if it's a relative path."""
-    value = container[key]
-    if not isinstance(value, str):
-        return
-    p = Path(value)
-    if p.is_absolute():
-        return
-    container[key] = str((original_dir / p).resolve())
+def _absolute(path: str, original_dir: Path) -> str:
+    """The path anchored at `original_dir`, or as it is when it is absolute."""
+    if Path(path).is_absolute():
+        return path
+    return str((original_dir / path).resolve())
 
 
-def remove_entries(
-    doc: TOMLDocument,
-    by_section: dict[str, list[str]],
-) -> None:
-    """Remove the given entries from `doc`'s override/constraint arrays.
-
-    Mutates `doc` in place. Comments and formatting on untouched lines
-    are preserved by tomlkit.
-    """
+def remove_entries(text: str, by_section: dict[str, list[str]]) -> str:
+    """Remove the given entries from the override/constraint arrays."""
+    doc = tomlkit.parse(text)
     for section_key, entries in by_section.items():
         arr = get_uv_array(doc, section_key)
         for entry in entries:
             arr.remove(entry)
+    return tomlkit.dumps(doc)
 
 
 def prepare_modified_text(
@@ -162,8 +147,6 @@ def prepare_modified_text(
 
     Relative paths are absolutised and a dynamic version is pinned so
     that the copy locks in a directory that holds nothing else.
-
-    Pure transformation: parse, mutate in memory, serialise back.
     """
     doc = tomlkit.parse(original_text)
     arr = get_uv_array(doc, section_key)
@@ -171,6 +154,4 @@ def prepare_modified_text(
     for item in list(arr):
         if is_same_requirement(str(item), req):
             arr.remove(item)
-    rewrite_paths(doc, original_dir)
-    pin_dynamic_version(doc)
-    return tomlkit.dumps(doc)
+    return pin_dynamic_version(rewrite_paths(tomlkit.dumps(doc), original_dir))
