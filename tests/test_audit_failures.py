@@ -29,10 +29,10 @@ from footfault import Failure, Patch, Result, check, run
 from packaging.requirements import Requirement
 from packaging.version import Version
 
-from uv_override_prune import analyze, fetch
-from uv_override_prune.core import (
-    AuditReport,
-    AuditTargets,
+from uv_override_prune import fetch_service
+from uv_override_prune.analyze_logic import Result as Verdict
+from uv_override_prune.audit_logic import AuditReport, AuditTargets
+from uv_override_prune.audit_service import (
     _check_upper_bound,
     _run_uv_lock,
     audit,
@@ -100,7 +100,7 @@ REFUSALS = [
     for status in (401, 403, 404)
 ]
 DOWNLOAD = Patch(
-    fetch.urlopen,
+    fetch_service.urlopen,
     fake=download,
     failures=[
         Failure(URLError("connection refused")),
@@ -174,7 +174,7 @@ def test_each_failure_of_an_audit_costs_one_verdict_and_is_told(project):
         audit,
         args=[project],
         patches=PATCHES,
-        reset=[fetch.fetch_metadata.cache_clear],
+        reset=[fetch_service.fetch_metadata.cache_clear],
     )
 
     # The scenario reaches every patch and more than one verdict.
@@ -225,17 +225,17 @@ def test_an_entry_gets_its_verdict_or_the_reason_it_has_none(project):
         evaluate_entry,
         args=[TARGETS, "override-dependencies", "urllib3~=2.1"],
         patches=PATCHES,
-        reset=[fetch.fetch_metadata.cache_clear],
+        reset=[fetch_service.fetch_metadata.cache_clear],
     )
 
-    assert happy.return_value == analyze.Result("prune", "2.9.0 -> 2.8.1 (downgrade)")
+    assert happy.return_value == Verdict("prune", "2.9.0 -> 2.8.1 (downgrade)")
 
-    def the_reason_is_told_when_there_is_no_verdict(result: Result[analyze.Result]):
+    def the_reason_is_told_when_there_is_no_verdict(result: Result[Verdict]):
         if refused(result):
-            expected = analyze.Result("skip", "(no metadata: requests)")
+            expected = Verdict("skip", "(no metadata: requests)")
         elif due := errors_due(result):
             (reason,) = due
-            expected = analyze.Result("error", reason)
+            expected = Verdict("error", reason)
         else:
             expected = happy.return_value
         assert result.return_value == expected
@@ -245,20 +245,20 @@ def test_an_entry_gets_its_verdict_or_the_reason_it_has_none(project):
     # Entries that `uv lock` could say nothing about are not locked at all.
     dynamic = replace(TARGETS, text='[project]\ndynamic = ["dependencies"]\n')
     for targets, entry, expected in [
-        (TARGETS, "not a requirement", analyze.Result("error", "parse error")),
+        (TARGETS, "not a requirement", Verdict("error", "parse error")),
         (
             TARGETS,
             '{ package = { name = "requests" }, dependencies = ["idna>=3"] }',
-            analyze.Result("skip", "(scoped)"),
+            Verdict("skip", "(scoped)"),
         ),
-        (TARGETS, "idna!=3", analyze.Result("skip", "(unsupported-specifier)")),
-        (TARGETS, "idna", analyze.Result("skip", "(unsupported-specifier)")),
+        (TARGETS, "idna!=3", Verdict("skip", "(unsupported-specifier)")),
+        (TARGETS, "idna", Verdict("skip", "(unsupported-specifier)")),
         (
             TARGETS,
             "idna>=3; python_version >= '3'",
-            analyze.Result("skip", "(has-marker)"),
+            Verdict("skip", "(has-marker)"),
         ),
-        (dynamic, "idna>=3", analyze.Result("skip", "(dynamic-metadata)")),
+        (dynamic, "idna>=3", Verdict("skip", "(dynamic-metadata)")),
     ]:
         assert evaluate_entry(targets, "override-dependencies", entry) == expected
 
@@ -270,17 +270,17 @@ def test_a_copy_of_an_entry_is_prunable_whatever_fails_for_the_first(project):
         evaluate_section,
         args=[TARGETS, "override-dependencies", items],
         patches=PATCHES,
-        reset=[fetch.fetch_metadata.cache_clear],
+        reset=[fetch_service.fetch_metadata.cache_clear],
     )
 
     assert [r.status for r in happy.return_value] == ["prune"] * 3
 
-    def the_copy_is_prunable(result: Result[Iterator[analyze.Result]]):
+    def the_copy_is_prunable(result: Result[Iterator[Verdict]]):
         *_, copy = result.return_value
-        assert copy == analyze.Result("prune", "(duplicate)")
+        assert copy == Verdict("prune", "(duplicate)")
 
     def the_others_are_evaluated_each_on_its_own(
-        result: Result[Iterator[analyze.Result]],
+        result: Result[Iterator[Verdict]],
     ):
         errors = Counter(r.value for r in result.return_value if r.status == "error")
         assert errors == errors_due(result)
@@ -296,7 +296,7 @@ def test_a_copy_of_an_entry_is_prunable_whatever_fails_for_the_first(project):
         ("urllib3~=2.1", None),
         (
             "certifi<9999",
-            analyze.Result("keep", "1.0, 2.0 (may go past the upper bound later)"),
+            Verdict("keep", "1.0, 2.0 (may go past the upper bound later)"),
         ),
     ],
 )
@@ -308,16 +308,16 @@ def test_an_upper_bound_is_not_dropped_on_metadata_that_was_not_read(entry, verd
         _check_upper_bound,
         args=[Requirement(entry), resolved, lock_doc],
         patches=[DOWNLOAD],
-        reset=[fetch.fetch_metadata.cache_clear],
+        reset=[fetch_service.fetch_metadata.cache_clear],
     )
 
     assert happy.return_value == verdict
 
-    def the_reason_is_told(result: Result[analyze.Result | None]):
+    def the_reason_is_told(result: Result[Verdict | None]):
         assert result.return_value == (
-            analyze.Result("skip", "(no metadata: requests)")
+            Verdict("skip", "(no metadata: requests)")
             if refused(result)
-            else analyze.Result("error", "(metadata fetch failed: requests)")
+            else Verdict("error", "(metadata fetch failed: requests)")
         )
 
     check(failed, the_reason_is_told)

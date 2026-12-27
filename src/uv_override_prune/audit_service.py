@@ -1,7 +1,7 @@
 """High-level orchestration: audit() and apply_fix().
 
-Wires the pure logic in `analyze` and `rewrite` to actual file I/O
-and the `uv lock` subprocess for the CLI.
+Wires the pure functions of the `*_logic` modules to actual file I/O,
+the `uv lock` subprocess and the index for the CLI.
 """
 
 import os
@@ -9,8 +9,6 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
-from functools import cached_property
 from http.client import HTTPException
 from pathlib import Path
 
@@ -18,9 +16,8 @@ import tomlkit
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import Version
-from tomlkit.items import InlineTable, Item
 
-from .analyze import (
+from .analyze_logic import (
     Result,
     classify,
     duplicate_indexes,
@@ -28,73 +25,21 @@ from .analyze import (
     is_scoped,
     is_supported,
 )
-from .bounds import (
+from .audit_logic import (
+    AuditReport,
+    AuditTargets,
+    EntryResult,
+    find_targets,
+    judge_upper_bound,
+)
+from .bounds_logic import (
     find_consumers,
     ranges_beyond,
     ranges_in_metadata,
     still_reachable,
 )
-from .fetch import fetch_metadata
-from .rewrite import (
-    dynamic_build_fields,
-    get_uv_array,
-    prepare_modified_text,
-    remove_entries,
-)
-
-FIELDS = ("override-dependencies", "constraint-dependencies")
-
-
-@dataclass(frozen=True)
-class EntryResult:
-    """The audit outcome for a single override/constraint entry."""
-
-    section: str  # "override-dependencies" | "constraint-dependencies"
-    entry: str
-    result: Result
-
-    @property
-    def status(self) -> str:
-        return self.result.status
-
-
-@dataclass(frozen=True)
-class AuditReport:
-    """The audit outcome for a whole pyproject.toml.
-
-    Immutable: `entries` is a tuple, and the dataclass is frozen so the
-    field cannot be reassigned post-construction.
-    """
-
-    entries: tuple[EntryResult, ...]
-
-    def prunable(self) -> list[EntryResult]:
-        """Entries that are safe to remove (status == 'prune')."""
-        return [e for e in self.entries if e.status == "prune"]
-
-    def errors(self) -> list[EntryResult]:
-        """Entries that could not be evaluated (status == 'error')."""
-        return [e for e in self.entries if e.status == "error"]
-
-    def exit_code(self, *, fixed: bool) -> int:
-        """Process exit code for this report.
-
-        An entry that could not be evaluated means the audit is incomplete,
-        which outranks everything else: a clean-looking run that skipped its
-        checks must not pass CI.
-        """
-        if self.errors():
-            return 2
-        if self.prunable() and not fixed:
-            return 1
-        return 0
-
-    def by_section(self) -> dict[str, list[str]]:
-        """Prunable entries grouped by field name (input shape for apply_fix)."""
-        out: dict[str, list[str]] = {}
-        for e in self.prunable():
-            out.setdefault(e.section, []).append(e.entry)
-        return out
+from .fetch_service import fetch_metadata
+from .rewrite_logic import prepare_modified_text, remove_entries
 
 
 def _run_uv_lock(project_dir: Path) -> bool:
@@ -116,35 +61,6 @@ def _run_uv_lock(project_dir: Path) -> bool:
     return completed.returncode == 0
 
 
-@dataclass(frozen=True)
-class AuditTargets:
-    """The parsed pyproject.toml input for an audit run.
-
-    Holds the original TOML text, its directory (for resolving relative
-    paths in the modified copy), the project's `uv.lock` text (None when
-    the project has no lockfile), and the override/constraint entries
-    grouped by section in declaration order.
-    """
-
-    text: str
-    base_dir: Path
-    lock_text: str | None
-    sections: tuple[tuple[str, tuple[str, ...]], ...]
-
-    @cached_property
-    def needs_build(self) -> bool:
-        """Whether uv can lock the project only by building it.
-
-        The same for every entry, so the TOML is parsed once per audit.
-        """
-        return bool(dynamic_build_fields(tomlkit.parse(self.text)))
-
-    @cached_property
-    def lock_doc(self) -> Mapping[str, object]:
-        """The project's parsed `uv.lock`; empty without a lockfile."""
-        return tomlkit.parse(self.lock_text or "")
-
-
 def load_targets(pyproject_path: Path | str) -> AuditTargets:
     """Read a pyproject.toml and collect the override/constraint targets.
 
@@ -153,36 +69,9 @@ def load_targets(pyproject_path: Path | str) -> AuditTargets:
     """
     path = Path(pyproject_path).resolve()
     text = path.read_text()
-    doc = tomlkit.parse(text)
-    base_dir = path.parent
-    lock_path = base_dir / "uv.lock"
+    lock_path = path.parent / "uv.lock"
     lock_text = lock_path.read_text() if lock_path.is_file() else None
-
-    sections: list[tuple[str, tuple[str, ...]]] = []
-    for section in FIELDS:
-        try:
-            arr = get_uv_array(doc, section)
-        except (KeyError, TypeError):
-            continue
-        sections.append((section, tuple(_entry_text(e) for e in arr)))
-
-    return AuditTargets(
-        text=text,
-        base_dir=base_dir,
-        lock_text=lock_text,
-        sections=tuple(sections),
-    )
-
-
-def _entry_text(item: Item) -> str:
-    """The text an entry is shown and matched by.
-
-    A string entry is its requirement. A scoped override is a table, so
-    it is kept as written in pyproject.toml.
-    """
-    if isinstance(item, InlineTable):
-        return item.as_string()
-    return str(item)
+    return find_targets(text, path.parent, lock_text)
 
 
 def evaluate_entry(
@@ -283,14 +172,7 @@ def _check_upper_bound(
         ranges = ranges_in_metadata(text, canonicalize_name(req.name))
         beyond = still_reachable(ranges, beyond)
 
-    if not beyond:
-        return None
-    if failed:
-        return Result("error", f"(metadata fetch failed: {', '.join(failed)})")
-    if unavailable:
-        return Result("skip", f"(no metadata: {', '.join(unavailable)})")
-    versions = ", ".join(str(v) for v in sorted(set(resolved)))
-    return Result("keep", f"{versions} (may go past the upper bound later)")
+    return judge_upper_bound(resolved, beyond, failed, unavailable)
 
 
 def evaluate_section(
@@ -343,13 +225,12 @@ def apply_fix(
     was.
     """
     path = Path(pyproject_path).resolve()
-    doc = tomlkit.parse(path.read_text())
-    remove_entries(doc, by_section)
+    text = remove_entries(path.read_text(), by_section)
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     os.close(fd)
     written = Path(name)
     try:
-        written.write_text(tomlkit.dumps(doc))
+        written.write_text(text)
         shutil.copymode(path, written)
         written.replace(path)
     except BaseException:

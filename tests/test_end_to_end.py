@@ -7,8 +7,8 @@ from tempfile import TemporaryDirectory
 import tomlkit
 from packaging.version import Version
 
-from uv_override_prune.analyze import Result
-from uv_override_prune.core import EntryResult, audit
+from uv_override_prune.analyze_logic import Result
+from uv_override_prune.audit_service import EntryResult, audit
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
