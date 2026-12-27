@@ -7,8 +7,10 @@ from enumeration import sequences
 from packaging.version import Version
 
 from uv_override_prune.rewrite import (
+    _get_table,
+    dynamic_build_fields,
+    get_uv_array,
     prepare_modified_text,
-    rewrite_paths,
 )
 
 # Text that TOML has to quote or escape, and text outside ASCII.
@@ -90,6 +92,8 @@ def check_path_targets_and_other_metadata(
                         for i, path in enumerate(source_paths)
                     }
                 )
+                # Not a path: uv is left to refuse it.
+                source_table["number"] = {"path": 42}
             uv["sources"] = source_table
         if workspace_mode != "absent":
             workspace: dict[str, object] = {"exclude": ["excluded/*"]}
@@ -123,20 +127,6 @@ def check_path_targets_and_other_metadata(
             prepare_modified_text(result, "override-dependencies", "foo>=1.0", base)
             == result
         )
-
-
-def test_rewrite_paths_handles_non_table_tool_uv():
-    original = '[tool]\nuv = "not a table"\n'
-    doc = tomlkit.parse(original)
-    rewrite_paths(doc, Path("/projects/foo"))
-    assert tomlkit.dumps(doc) == original
-
-
-def test_rewrite_paths_handles_non_string_source_path():
-    original = "[tool.uv.sources.mypkg]\npath = 42\n"
-    doc = tomlkit.parse(original)
-    rewrite_paths(doc, Path("/projects/foo"))
-    assert tomlkit.dumps(doc) == original
 
 
 REMOVAL_TEMPLATES = [
@@ -295,3 +285,35 @@ def check_static_version_without_changing_other_metadata(
         prepare_modified_text(result, "override-dependencies", "remove>=1.0", Path("/"))
         == result
     )
+
+
+def test_a_build_is_needed_only_for_the_dynamic_fields_that_resolution_reads():
+    read = ["dependencies", "optional-dependencies", "requires-python"]
+    unread = ["version", "description", "classifiers", "readme", "license", "urls"]
+    for length in range(4):
+        for chosen in permutations([*read, *unread], length):
+            text = tomlkit.dumps({"project": {"name": "demo", "dynamic": chosen}})
+            doc = tomlkit.parse(text)
+            assert sorted(dynamic_build_fields(doc)) == sorted(
+                field for field in chosen if field not in unread
+            )
+            assert tomlkit.dumps(doc) == text
+    for static in ("", '[project]\nname = "demo"\ndependencies = []\n'):
+        assert dynamic_build_fields(tomlkit.parse(static)) == []
+
+
+def test_the_array_of_a_section_is_the_one_in_the_document():
+    entries = ["foo>=1.0", "not a valid req"]
+    for first, second in product(sequences(entries, 2), repeat=2):
+        held = dict(zip(SECTIONS, (first, second), strict=True))
+        doc = tomlkit.parse(tomlkit.dumps({"tool": {"uv": held}}))
+        for section in SECTIONS:
+            assert get_uv_array(doc, section) == held[section]
+
+
+def test_a_table_is_found_only_where_every_step_is_a_table():
+    document = {"a": {"b": {"c": 1}, "x": "text"}, "x": ["b"]}
+    tables = {(): document, ("a",): document["a"], ("a", "b"): {"c": 1}}
+    doc = tomlkit.parse(tomlkit.dumps(document))
+    for keys in sequences(["a", "b", "c", "x"], 3):
+        assert _get_table(doc, *keys) == tables.get(tuple(keys))

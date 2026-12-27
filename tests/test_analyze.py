@@ -1,4 +1,4 @@
-from itertools import product
+from itertools import pairwise, product
 
 import tomlkit
 from enumeration import sequences
@@ -7,9 +7,13 @@ from packaging.version import Version
 
 from uv_override_prune.analyze import (
     Result,
+    _join_versions,
     classify,
     duplicate_indexes,
     find_resolved_versions,
+    is_same_requirement,
+    is_scoped,
+    is_supported,
 )
 
 # Minors 9 and 10 put a release whose text sorts the other way from its
@@ -49,22 +53,42 @@ def test_classification_agrees_with_numeric_bounds():
 
 
 def test_classification_shows_what_pruning_would_lower():
-    req = Requirement("foo>=1.0,<3")
-    cases = [
-        (["2.0"], [], "2.0"),
-        (["2.0"], ["2.0"], "2.0"),
-        (["2.10"], ["2.9"], "2.10"),
-        (["2.9"], ["2.10"], "2.10 -> 2.9 (downgrade)"),
-        (["2.0", "1.0"], ["2.0"], "2.0 -> 1.0, 2.0 (downgrade)"),
-        (["1.0"], ["1.0", "2.0"], "1.0, 2.0 -> 1.0 (downgrade)"),
-    ]
-    for resolved, installed, value in cases:
-        result = classify(
-            req, [Version(v) for v in resolved], [Version(v) for v in installed]
+    req = Requirement("foo>=0.9,<3")
+    # Releases the entry allows, so that every verdict is to prune.
+    allowed = [r for r in RELEASES if r >= (0, 9)]
+
+    def versions(releases):
+        return [Version(f"{major}.{minor}") for major, minor in releases]
+
+    def shown(releases):
+        return ", ".join(f"{major}.{minor}" for major, minor in sorted(set(releases)))
+
+    for resolved, installed in product(sequences(allowed, 2), repeat=2):
+        if not resolved:
+            continue
+        # One end of what is locked now would be below where it was.
+        lowered = installed and any(
+            sorted(resolved)[end] < sorted(installed)[end] for end in (0, -1)
         )
-        assert result == Result("prune", value)
-    kept = classify(req, [Version("0.9")], [Version("2.0")])
-    assert kept == Result("keep", "0.9")
+        value = shown(resolved)
+        if lowered:
+            value = f"{shown(installed)} -> {value} (downgrade)"
+        case = (resolved, installed)
+        result = classify(req, versions(resolved), versions(installed))
+        assert result == Result("prune", value), case
+        # A version below the bound decides alone, whatever is installed.
+        kept = classify(req, versions([(0, 8), *resolved]), versions(installed))
+        assert kept == Result("keep", "0.8"), case
+
+
+def test_only_entries_that_limit_versions_from_below_or_above_are_supported():
+    limits = [">=1.0", ">1.0", "<=2.0", "<2.0", "==1.5", "==1.*", "~=1.0"]
+    others = ["!=1.5", "!=1.*", "===1.5"]
+    for extra, chosen in product(["", "[a]"], sequences(limits + others, 3)):
+        req = Requirement(f"foo{extra}{','.join(chosen)}")
+        supported = bool(chosen) and not set(chosen) & set(others)
+        assert is_supported(req) == supported, chosen
+    assert not is_supported(Requirement("foo @ https://example.com/package.whl"))
 
 
 SPELLINGS = [
@@ -164,3 +188,40 @@ def test_duplicate_removal_keeps_the_first_of_each_requirement():
         assert values == original
         survivors = [value for i, value in enumerate(values) if i not in duplicates]
         assert duplicate_indexes(survivors) == frozenset(), original
+
+
+def test_the_same_requirement_is_recognised_in_any_spelling():
+    for name, version in product(["foo", "click", "some-package"], [0, 1, 20]):
+        spelled = [
+            (
+                identity,
+                text.format(
+                    name=name, alias=name.upper().replace("-", "_"), version=version
+                ),
+            )
+            for identity, text in DUPLICATE_TEMPLATES
+        ]
+        for (identity, raw), (other, text) in product(spelled, repeat=2):
+            if other is not None:
+                assert is_same_requirement(raw, Requirement(text)) == (
+                    identity == other
+                ), (raw, text)
+
+
+def test_versions_are_listed_once_each_from_the_lowest():
+    for releases in sequences(RELEASES, 3):
+        listed = _join_versions([Version(f"{a}.{b}") for a, b in releases])
+        read = [tuple(map(int, v.split("."))) for v in listed.split(", ") if v]
+        assert set(read) == set(releases)
+        assert all(low < high for low, high in pairwise(read))
+
+
+def test_only_a_table_is_a_scoped_override():
+    for name, extra, bound in product(
+        ("foo", "Some_pkg"), ("", "[a]"), ("", ">=1.0", "; python_version < '3'")
+    ):
+        entry = f"{name}{extra}{bound}"
+        assert not is_scoped(entry)
+        for opening, closing in (("{", "}"), ("{ ", " }")):
+            table = f'package = {{ name = "{name}" }}, dependencies = ["{entry}"]'
+            assert is_scoped(f"{opening}{table}{closing}")

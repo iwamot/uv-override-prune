@@ -1,13 +1,12 @@
-"""What an audit reports when `uv lock`, a metadata download or a file
-operation fails.
+"""What each step of an audit answers when `uv lock`, a metadata download or
+a file operation fails.
 
-The audit's subprocess and network calls are answered from fixtures, and
-each run fails one of them, at every position and in every way its patch
-lists; when that failure brings about calls the audit would not otherwise
-make, a run also fails each of those. Every call in the scenario bears on a
-verdict, so whatever fails, the audit must not raise, no entry may come out
-as anything but its verdict without failures or an error, each failed lock
-fails one verdict, and the exit code must say the audit is incomplete.
+The subprocess and network calls are answered from fixtures, and each run
+fails one of the calls, at every position and in every way its patch lists;
+when that failure brings about calls the audit would not otherwise make, a
+run also fails each of those. Every call but the removal of a copy bears on a
+verdict, so a failed one must turn that verdict into an error, and nothing
+else.
 """
 
 import errno
@@ -15,6 +14,9 @@ import os
 import shutil
 import subprocess
 import tempfile
+from collections import Counter
+from collections.abc import Iterator
+from dataclasses import replace
 from email.message import Message
 from http.client import IncompleteRead
 from io import BytesIO
@@ -23,16 +25,31 @@ from urllib.error import HTTPError, URLError
 
 import pytest
 import tomlkit
-from footfault import Call, Failure, Patch, Result, check, run
+from footfault import Failure, Patch, Result, check, run
+from packaging.requirements import Requirement
+from packaging.version import Version
 
 from uv_override_prune import analyze, fetch
-from uv_override_prune.core import AuditReport, EntryResult, audit
+from uv_override_prune.core import (
+    AuditReport,
+    AuditTargets,
+    _check_upper_bound,
+    _run_uv_lock,
+    audit,
+    evaluate_entry,
+    evaluate_section,
+    load_targets,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures" / "requests"
 
 # Locked with the real `uv lock`. requests 2.34.2 declares urllib3<3 and
 # certifi without an upper bound, so the urllib3 and certifi entries make the
 # audit download its metadata; the others are settled by the lock alone.
+ENTRIES = {
+    "override-dependencies": ["urllib3>=2.1,<2.999", "urllib3~=2.1", "idna>=3"],
+    "constraint-dependencies": ["certifi<9999", "charset-normalizer>=3"],
+}
 PROJECT = {
     "project": {
         "name": "exp",
@@ -41,21 +58,23 @@ PROJECT = {
         "dependencies": ["requests==2.34.2"],
     },
     "tool": {
-        "uv": {
-            "override-dependencies": [
-                "urllib3>=2.1,<2.999",
-                "urllib3~=2.1",
-                "idna>=3",
-            ],
-            "constraint-dependencies": ["certifi<9999", "charset-normalizer>=3"],
-        }
+        "uv": ENTRIES,
     },
 }
 
 
+PYPROJECT = tomlkit.dumps(PROJECT)
+LOCKED = (FIXTURES / "uv.lock").read_text()
+# What the project has locked before the audit, with a later urllib3 than it
+# gets without its entries.
+INSTALLED = LOCKED.replace('version = "2.8.1"', 'version = "2.9.0"')
+
+
 def lock(args: list[str], **_: object) -> subprocess.CompletedProcess[str]:
     project = Path(args[args.index("--project") + 1])
-    shutil.copyfile(FIXTURES / "uv.lock", project / "uv.lock")
+    # uv keeps the versions that are locked where it can, so it needs them.
+    assert (project / "uv.lock").read_text() == INSTALLED
+    (project / "uv.lock").write_bytes(LOCKED.encode())
     return subprocess.CompletedProcess(args, 0, "", "")
 
 
@@ -63,6 +82,7 @@ def download(url: str, **_: object) -> BytesIO:
     return BytesIO((FIXTURES / "requests-2.34.2.metadata").read_bytes())
 
 
+FIND_UV = Patch(shutil.which, failures=[Failure(None, label="uv not found")])
 LOCK = Patch(
     subprocess.run,
     fake=lock,
@@ -73,9 +93,12 @@ LOCK = Patch(
     ],
 )
 
-# A download that the index answers with 401, 403 or 404 is not among the
-# failures: that is the index saying it does not serve the file, which the
-# audit reports as a skip.
+# The index says it does not serve the file. That is an answer, so the entry
+# is skipped rather than reported as an error.
+REFUSALS = [
+    Failure(HTTPError("https://files.example", status, "", Message(), None))
+    for status in (401, 403, 404)
+]
 DOWNLOAD = Patch(
     fetch.urlopen,
     fake=download,
@@ -84,86 +107,12 @@ DOWNLOAD = Patch(
         Failure(TimeoutError("timed out")),
         Failure(HTTPError("https://files.example", 500, "", Message(), None)),
         Failure(IncompleteRead(b"")),
+        *REFUSALS,
     ],
 )
 
-
-def test_a_failed_lock_or_download_only_ever_turns_a_verdict_into_an_error(
-    tmp_path,
-):
-    (tmp_path / "pyproject.toml").write_text(tomlkit.dumps(PROJECT))
-    (tmp_path / "uv.lock").write_text((FIXTURES / "uv.lock").read_text())
-
-    happy, *failed = run(
-        lambda: audit(tmp_path / "pyproject.toml"),
-        [LOCK, DOWNLOAD],
-        reset=[fetch.fetch_metadata.cache_clear],
-    )
-
-    # The scenario reaches both patches and more than one verdict.
-    assert {call.function for call in happy.calls()} == {
-        LOCK.function,
-        DOWNLOAD.function,
-    }
-    assert {e.status for e in happy.return_value.entries} == {"prune", "keep"}
-
-    def no_entry_comes_out_as_anything_but_its_verdict_or_an_error(
-        result: Result[AuditReport],
-    ):
-        for entry, expected in zip(
-            result.return_value.entries, happy.return_value.entries, strict=True
-        ):
-            assert entry.result in (
-                expected.result,
-                analyze.Result("error", entry.result.value),
-            ), entry
-
-    def each_failed_lock_fails_its_own_verdict_and_nothing_else(
-        result: Result[AuditReport],
-    ):
-        report = result.return_value
-        locks = result.failed_calls(to=LOCK)
-        if locks:
-            assert [e.result for e in report.errors()] == [
-                analyze.Result("error", "lock failed")
-            ] * len(locks), report
-
-    def the_exit_code_says_the_audit_is_incomplete(result: Result[AuditReport]):
-        assert result.return_value.exit_code(fixed=False) == 2
-        assert result.return_value.exit_code(fixed=True) == 2
-
-    check(
-        failed,
-        no_entry_comes_out_as_anything_but_its_verdict_or_an_error,
-        each_failed_lock_fails_its_own_verdict_and_nothing_else,
-        the_exit_code_says_the_audit_is_incomplete,
-    )
-
-
-@pytest.mark.parametrize("status", [401, 403, 404])
-def test_metadata_the_index_does_not_serve_leaves_the_entry_skipped(
-    status, tmp_path, monkeypatch
-):
-    def refuse(url: str, **_: object) -> BytesIO:
-        raise HTTPError(url, status, "", Message(), None)
-
-    monkeypatch.setattr(subprocess, "run", lock)
-    monkeypatch.setattr(fetch, "urlopen", refuse)
-    fetch.fetch_metadata.cache_clear()
-    (tmp_path / "pyproject.toml").write_text(tomlkit.dumps(PROJECT))
-    (tmp_path / "uv.lock").write_text((FIXTURES / "uv.lock").read_text())
-
-    report = audit(tmp_path / "pyproject.toml")
-
-    skipped = {e.entry: e.result.value for e in report.entries if e.status == "skip"}
-    assert skipped == dict.fromkeys(
-        ("urllib3>=2.1,<2.999", "urllib3~=2.1", "certifi<9999"),
-        "(no metadata: requests)",
-    )
-    assert report.errors() == []
-
-
 NO_SPACE = Failure(OSError(errno.ENOSPC, "No space left on device"))
+UNREADABLE = OSError(errno.EIO, "Input/output error")
 
 
 def in_temporary_copy(path: Path, *_: object, **__: object) -> bool:
@@ -175,78 +124,239 @@ def in_temporary_copy(path: Path, *_: object, **__: object) -> bool:
 COPY = [
     Patch(tempfile.mkdtemp, failures=[NO_SPACE]),
     Patch(Path.write_text, failures=[NO_SPACE]),
-    Patch(
-        Path.read_text,
-        failures=[
-            Failure(OSError(errno.EIO, "Input/output error"), when=in_temporary_copy)
-        ],
-    ),
+    Patch(Path.read_text, failures=[Failure(UNREADABLE, when=in_temporary_copy)]),
 ]
 REMOVE = Patch(os.rmdir, failures=[NO_SPACE])
+PATCHES = [FIND_UV, LOCK, DOWNLOAD, *COPY, REMOVE]
 
 
-def test_a_failed_file_operation_costs_at_most_the_verdict_of_its_entry(
-    tmp_path, monkeypatch
-):
-    project = tmp_path / "project"
+@pytest.fixture
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The project's pyproject.toml, with the copies made elsewhere."""
+    directory = tmp_path / "project"
     copies = tmp_path / "copies"
-    project.mkdir()
+    directory.mkdir()
     copies.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(copies))
-    (project / "pyproject.toml").write_text(tomlkit.dumps(PROJECT))
-    (project / "uv.lock").write_text((FIXTURES / "uv.lock").read_text())
-    answered = [
-        Patch(subprocess.run, fake=lock),
-        Patch(fetch.urlopen, fake=download),
-    ]
+    (directory / "pyproject.toml").write_text(PYPROJECT)
+    (directory / "uv.lock").write_text(INSTALLED)
+    return directory / "pyproject.toml"
 
+
+def refused[T](result: Result[T]) -> bool:
+    return any(failure in REFUSALS for failure in result.failures())
+
+
+def errors_due[T](result: Result[T]) -> Counter[str]:
+    """The errors that the failed calls of a run are to be told as."""
+    failed_locks = [
+        *result.failed_calls(to=FIND_UV),
+        *result.failed_calls(to=LOCK),
+    ]
+    downloads = [] if refused(result) else result.failed_calls(to=DOWNLOAD)
+    unread = result.failed_calls(to=Path.read_text)
+    unwritten = [
+        *result.failed_calls(to=tempfile.mkdtemp),
+        *result.failed_calls(to=Path.write_text),
+    ]
+    return +Counter(
+        {
+            "lock failed": len(failed_locks),
+            "(metadata fetch failed: requests)": len(downloads),
+            "(temporary copy failed: Input/output error)": len(unread),
+            "(temporary copy failed: No space left on device)": len(unwritten),
+        }
+    )
+
+
+def test_each_failure_of_an_audit_costs_one_verdict_and_is_told(project):
     happy, *failed = run(
-        lambda: audit(project / "pyproject.toml"),
-        [*COPY, REMOVE, *answered],
+        audit,
+        args=[project],
+        patches=PATCHES,
         reset=[fetch.fetch_metadata.cache_clear],
     )
 
-    assert happy.return_value.errors() == []
+    # The scenario reaches every patch and more than one verdict.
     assert {call.function for result in failed for call in result.failed_calls()} == {
-        patch.function for patch in (*COPY, REMOVE)
+        patch.function for patch in PATCHES
     }
+    assert {e.status for e in happy.return_value.entries} == {"prune", "keep"}
 
-    def lost(result: Result[AuditReport]) -> list[EntryResult]:
-        return [
-            entry
-            for entry, expected in zip(
-                result.return_value.entries, happy.return_value.entries, strict=True
-            )
-            if entry != expected
-        ]
-
-    # A copy that is left behind changes no verdict.
-    def costly(result: Result[AuditReport]) -> list[Call]:
-        return [
-            call for call in result.failed_calls() if call.function != REMOVE.function
-        ]
-
-    def each_failed_file_operation_but_a_removal_costs_one_verdict(
+    def every_entry_comes_out_as_its_verdict_unless_it_is_an_error_or_a_skip(
         result: Result[AuditReport],
     ):
-        assert len(lost(result)) == len(costly(result))
+        for entry, expected in zip(
+            result.return_value.entries, happy.return_value.entries, strict=True
+        ):
+            assert (entry.section, entry.entry) == (expected.section, expected.entry)
+            assert entry.status in ("error", "skip") or entry == expected
 
-    def a_lost_verdict_is_an_error_that_tells_what_failed(result: Result[AuditReport]):
-        for entry in lost(result):
-            assert entry.status == "error"
-            assert (
-                "No space left on device" in entry.result.value
-                or "Input/output error" in entry.result.value
-            )
+    def each_failed_call_costs_one_verdict_and_is_told(result: Result[AuditReport]):
+        told = Counter(e.result.value for e in result.return_value.errors())
+        assert told == errors_due(result)
 
-    def the_exit_code_says_the_audit_is_incomplete_only_when_a_verdict_is_lost(
+    def entries_are_skipped_only_when_the_index_does_not_serve_the_metadata(
         result: Result[AuditReport],
     ):
-        assert (result.return_value.exit_code(fixed=False) == 2) == bool(costly(result))
+        entries = result.return_value.entries
+        skipped = {e.entry: e.result.value for e in entries if e.status == "skip"}
+        needing_it = {"urllib3>=2.1,<2.999", "urllib3~=2.1", "certifi<9999"}
+        lost = {e.entry for e in result.return_value.errors()}
+        assert skipped == dict.fromkeys(
+            needing_it - lost if refused(result) else (), "(no metadata: requests)"
+        )
 
     check(
         failed,
-        each_failed_file_operation_but_a_removal_costs_one_verdict,
-        a_lost_verdict_is_an_error_that_tells_what_failed,
-        the_exit_code_says_the_audit_is_incomplete_only_when_a_verdict_is_lost,
+        every_entry_comes_out_as_its_verdict_unless_it_is_an_error_or_a_skip,
+        each_failed_call_costs_one_verdict_and_is_told,
+        entries_are_skipped_only_when_the_index_does_not_serve_the_metadata,
     )
+
+
+TARGETS = AuditTargets(
+    text=PYPROJECT, base_dir=Path("/project"), lock_text=INSTALLED, sections=()
+)
+
+
+def test_an_entry_gets_its_verdict_or_the_reason_it_has_none(project):
+    happy, *failed = run(
+        evaluate_entry,
+        args=[TARGETS, "override-dependencies", "urllib3~=2.1"],
+        patches=PATCHES,
+        reset=[fetch.fetch_metadata.cache_clear],
+    )
+
+    assert happy.return_value == analyze.Result("prune", "2.9.0 -> 2.8.1 (downgrade)")
+
+    def the_reason_is_told_when_there_is_no_verdict(result: Result[analyze.Result]):
+        if refused(result):
+            expected = analyze.Result("skip", "(no metadata: requests)")
+        elif due := errors_due(result):
+            (reason,) = due
+            expected = analyze.Result("error", reason)
+        else:
+            expected = happy.return_value
+        assert result.return_value == expected
+
+    check(failed, the_reason_is_told_when_there_is_no_verdict)
+
+    # Entries that `uv lock` could say nothing about are not locked at all.
+    dynamic = replace(TARGETS, text='[project]\ndynamic = ["dependencies"]\n')
+    for targets, entry, expected in [
+        (TARGETS, "not a requirement", analyze.Result("error", "parse error")),
+        (
+            TARGETS,
+            '{ package = { name = "requests" }, dependencies = ["idna>=3"] }',
+            analyze.Result("skip", "(scoped)"),
+        ),
+        (TARGETS, "idna!=3", analyze.Result("skip", "(unsupported-specifier)")),
+        (TARGETS, "idna", analyze.Result("skip", "(unsupported-specifier)")),
+        (
+            TARGETS,
+            "idna>=3; python_version >= '3'",
+            analyze.Result("skip", "(has-marker)"),
+        ),
+        (dynamic, "idna>=3", analyze.Result("skip", "(dynamic-metadata)")),
+    ]:
+        assert evaluate_entry(targets, "override-dependencies", entry) == expected
+
+
+def test_a_copy_of_an_entry_is_prunable_whatever_fails_for_the_first(project):
+    items = ["urllib3~=2.1", "idna>=3", "urllib3 ~= 2.1"]
+
+    happy, *failed = run(
+        evaluate_section,
+        args=[TARGETS, "override-dependencies", items],
+        patches=PATCHES,
+        reset=[fetch.fetch_metadata.cache_clear],
+    )
+
+    assert [r.status for r in happy.return_value] == ["prune"] * 3
+
+    def the_copy_is_prunable(result: Result[Iterator[analyze.Result]]):
+        *_, copy = result.return_value
+        assert copy == analyze.Result("prune", "(duplicate)")
+
+    def the_others_are_evaluated_each_on_its_own(
+        result: Result[Iterator[analyze.Result]],
+    ):
+        errors = Counter(r.value for r in result.return_value if r.status == "error")
+        assert errors == errors_due(result)
+
+    check(failed, the_copy_is_prunable, the_others_are_evaluated_each_on_its_own)
+
+
+# Entries for packages that requests needs, each with why it is not to be
+# pruned for its upper bound: requests declares urllib3<3 and any certifi.
+@pytest.mark.parametrize(
+    ("entry", "verdict"),
+    [
+        ("urllib3~=2.1", None),
+        (
+            "certifi<9999",
+            analyze.Result("keep", "1.0, 2.0 (may go past the upper bound later)"),
+        ),
+    ],
+)
+def test_an_upper_bound_is_not_dropped_on_metadata_that_was_not_read(entry, verdict):
+    lock_doc = tomlkit.parse(LOCKED)
+    resolved = [Version("2.0"), Version("1.0"), Version("2.0")]
+
+    happy, *failed = run(
+        _check_upper_bound,
+        args=[Requirement(entry), resolved, lock_doc],
+        patches=[DOWNLOAD],
+        reset=[fetch.fetch_metadata.cache_clear],
+    )
+
+    assert happy.return_value == verdict
+
+    def the_reason_is_told(result: Result[analyze.Result | None]):
+        assert result.return_value == (
+            analyze.Result("skip", "(no metadata: requests)")
+            if refused(result)
+            else analyze.Result("error", "(metadata fetch failed: requests)")
+        )
+
+    check(failed, the_reason_is_told)
+
+
+def test_a_lock_succeeds_only_when_uv_says_so(tmp_path):
+    happy, *failed = run(
+        _run_uv_lock,
+        args=[tmp_path],
+        patches=[FIND_UV, LOCK],
+        reset=[lambda: (tmp_path / "uv.lock").write_text(INSTALLED)],
+    )
+
+    assert happy.return_value is True
+
+    def a_failed_lock_is_told(result: Result[bool]):
+        assert result.return_value is False
+
+    check(failed, a_failed_lock_is_told)
+
+
+def test_a_project_that_cannot_be_read_is_not_taken_for_one_without_a_lockfile(
+    project,
+):
+    runs = run(
+        load_targets,
+        args=[project],
+        patches=[Patch(Path.read_text, failures=[Failure(UNREADABLE)])],
+    )
+
+    targets = next(runs).return_value
+    assert targets.text == PYPROJECT
+    assert targets.base_dir == project.parent
+    assert targets.lock_text == INSTALLED
+    assert targets.sections == tuple(
+        (section, tuple(entries)) for section, entries in ENTRIES.items()
+    )
+
+    def the_failed_read_is_raised(result: Result[AuditTargets]):
+        assert result.raised is UNREADABLE
+
+    assert check(runs, the_failed_read_is_raised) == 2

@@ -1,84 +1,160 @@
-from packaging.specifiers import SpecifierSet
+from copy import deepcopy
+from itertools import permutations, product
+
+from enumeration import sequences
+from packaging.specifiers import Specifier, SpecifierSet
+from packaging.version import Version
 
 from uv_override_prune.bounds import (
     Consumer,
+    _beyond,
+    _consumer,
+    _from_next,
+    _is_project,
+    _mentions,
+    _name,
+    _ranges_in_force,
+    _ranges_in_requirements,
+    _table,
+    _tables,
     find_consumers,
     ranges_beyond,
     ranges_in_metadata,
     still_reachable,
 )
 
+# Every release around the bounds below, with its pre-releases, and one
+# release between it and the next.
+VERSIONS = [
+    Version(f"{epoch}{release}{suffix}")
+    for epoch in ("", "1!")
+    for release in (
+        *("1.9", "2.0", "2.1", "2.1.2", "2.1.3", "2.1.4", "2.2", "2.4"),
+        *("2.5", "2.5.1", "2.5.2", "2.6", "2.999", "3.0", "3.1", "3.5", "3.6"),
+        *("4.0", "4.1", "5.0"),
+    )
+    for suffix in (".dev0", "a1", "rc1", "rc2", "", ".0.1")
+]
+BOUNDS = [
+    *("<3", "<3.0rc1", "<=2.5", "==2.5.0", "==2.5.0+cpu", "==2.5.*", "==2.*"),
+    *("~=2.1", "~=2.1.3", "~=1!2.1", "<4", "<=3.5", "==1!2.1"),
+]
+LOWER_BOUNDS = [">=2.1", ">2.1", ">=1!2.1", ">2.1rc1"]
+DECLARED = [
+    *("", ">=2", "<2", "<3", "<3.0.0,>=2", "<=3", "<4", "<3.0rc1", "<=3.0rc1"),
+    *("~=2.0", "==2.*", "<=2.5", "<2.6", "==2.5.0", "==2.5.*", "~=2.5.1", "~=2.5"),
+    *("<3.1", "<2.2", "<1!3", "<1!4", "<3.5"),
+]
 
-def test_declared_ranges_enforce_an_upper_bound_only_when_they_stay_below_it():
-    # (entry, ranges of which one is in force, whether they enforce the bound)
-    cases = [
-        (">=2.1", [""], True),
-        (">2.1", [], True),
-        ("<3", [], False),
-        ("<3", [""], False),
-        ("<3", [">=2"], False),
-        ("<3", ["<3"], True),
-        ("<3", ["<3.0.0,>=2"], True),
-        ("<3", ["<=3"], False),
-        ("<3", ["<4"], False),
-        ("<3", ["<3.0rc1"], False),
-        ("<3", ["~=2.0"], True),
-        ("<3", ["==2.*"], True),
-        ("<3", ["<2", "<3"], True),
-        ("<3", ["<2", "<4"], False),
-        ("<3.0rc1", ["<3.0rc1"], True),
-        ("<3.0rc1", ["<=3.0rc1"], False),
-        ("<=2.5", ["<=2.5"], True),
-        ("<=2.5", ["<2.6"], False),
-        ("==2.5.0", ["==2.5.0"], True),
-        ("==2.5.0", ["==2.5.*"], False),
-        ("==2.5.0+cpu", ["==2.5.0"], True),
-        ("==2.5.*", ["~=2.5.1"], True),
-        ("==2.5.*", ["~=2.5"], False),
-        ("~=2.1", ["<3"], True),
-        ("~=2.1", ["<3.1"], False),
-        ("~=2.1.3", ["<2.2"], True),
-        ("~=2.1.3", ["<3"], False),
-        ("~=1!2.1", ["<1!3"], True),
-        ("~=1!2.1", ["<1!4"], False),
-        ("<4,<=3.5", ["<4"], False),
-        ("<4,<=3.5", ["<3.5"], True),
-    ]
-    for entry, declared, enforced in cases:
-        ranges = [SpecifierSet(r) for r in declared]
-        left = still_reachable(ranges, ranges_beyond(SpecifierSet(entry)))
-        assert (left == []) == enforced, (entry, declared)
+
+def allowed(specifiers: str) -> set[Version]:
+    limits = SpecifierSet(specifiers)
+    return {v for v in VERSIONS if limits.contains(v, prereleases=True)}
+
+
+def above(bound: str) -> set[Version]:
+    """The versions above all that a bound allows.
+
+    A local label is a variant of the version it is put on.
+    """
+    return {v for v in VERSIONS if v > max(allowed(bound.replace("+cpu", "")))}
+
+
+def test_the_range_beyond_a_bound_is_all_that_lies_above_what_it_allows():
+    for bound in BOUNDS:
+        beyond = _beyond(Specifier(bound))
+        assert beyond is not None and allowed(beyond) == above(bound), bound
+    for bound in LOWER_BOUNDS:
+        assert _beyond(Specifier(bound)) is None, bound
+
+
+def test_the_range_from_the_next_release_starts_past_everything_in_this_one():
+    for epoch, release in product((0, 1), [(1,), (2,), (2, 1), (2, 5), (3, 0), (2, 9)]):
+        prefix = f"{epoch}!{'.'.join(map(str, release))}.*"
+        assert allowed(_from_next(epoch, release)) == {
+            v
+            for v in VERSIONS
+            if v > Version(prefix.removesuffix(".*"))
+            and v not in allowed(f"=={prefix}")
+        }, prefix
+
+
+def test_every_upper_bound_of_an_entry_has_a_range_beyond_it():
+    for chosen in sequences([*BOUNDS, *LOWER_BOUNDS], 2):
+        beyond = ranges_beyond(SpecifierSet(",".join(chosen)))
+        # The bounds of an entry are a set, in no order.
+        assert {frozenset(allowed(str(b))) for b in beyond} == {
+            frozenset(above(bound)) for bound in chosen if bound in BOUNDS
+        }, chosen
+
+
+def test_a_range_is_reachable_unless_all_declared_ranges_stay_out_of_it():
+    beyond = [">=3.dev0", ">=3.0rc1", ">2.5.0", ">=2.6.dev0", ">=1!3.dev0"]
+    reach = {declared: allowed(declared) for declared in [*DECLARED, *beyond]}
+    for declared in sequences(DECLARED, 2):
+        left = still_reachable(
+            [SpecifierSet(d) for d in declared], [SpecifierSet(b) for b in beyond]
+        )
+        assert left == [
+            SpecifierSet(b)
+            for b in beyond
+            if not declared or any(reach[b] & reach[d] for d in declared)
+        ], declared
+
+
+# Each row is a requirement, the range it puts on foo-bar if it is about
+# foo-bar, and whether that holds behind a marker only.
+REQUIREMENTS = [
+    ("other<1", None, False),
+    ("foo-bar-baz<1; python_version < '3.9'", None, True),
+    ("Foo_Bar <3,>=2", "<3,>=2", False),
+    ("foo-bar>=2.5", ">=2.5", False),
+    ("foo.bar", "", False),
+    ("foo-bar<3; extra == 'x'", "<3", True),
+    ("foo-bar<2.2; python_version < '3.9'", "<2.2", True),
+    ("FOO-BAR[y]<4; python_version >= '3.9'", "<4", True),
+]
+
+
+def ranges_told(rows) -> list[set[Version]]:
+    """What the ranges to be found for foo-bar allow, for rows as above."""
+    everywhere = [r for _, r, marked in rows if r is not None and not marked]
+    if everywhere:
+        # They hold together, so only what all of them allow is left.
+        return [set.intersection(*map(allowed, everywhere))]
+    return [allowed(r) for _, r, _ in rows if r is not None]
 
 
 def test_metadata_ranges_cover_every_environment():
     header = "Metadata-Version: 2.1\nName: parent\nVersion: 1.0\n"
-    cases = [
-        ([], []),
-        (["other<1"], []),
-        (["Foo_Bar <3,>=1"], ["<3,>=1"]),
-        (["foo-bar<3", "foo-bar>=1"], ["<3,>=1"]),
-        (["foo-bar<3", "foo-bar<2; python_version < '3.9'"], ["<3"]),
-        (["foo-bar<3; extra == 'x'"], ["<3"]),
-        (
-            ["foo-bar<2; python_version < '3.9'", "foo-bar<3; python_version >= '3.9'"],
-            ["<2", "<3"],
-        ),
-    ]
-    for lines, expected in cases:
-        text = header + "".join(f"Requires-Dist: {line}\n" for line in lines)
-        assert ranges_in_metadata(text, "foo-bar") == tuple(
-            SpecifierSet(e) for e in expected
-        )
+    for rows in sequences(REQUIREMENTS, 3):
+        text = header + "".join(f"Requires-Dist: {line}\n" for line, _, _ in rows)
+        found = ranges_in_metadata(text, "foo-bar")
+        assert [allowed(str(r)) for r in found] == ranges_told(rows), text
+
+
+def test_requirements_of_other_packages_put_no_range_on_the_target():
+    for rows in sequences(REQUIREMENTS, 3):
+        found = _ranges_in_requirements([line for line, _, _ in rows], "foo-bar")
+        assert [allowed(str(r)) for r in found] == ranges_told(rows), rows
+
+
+def test_ranges_behind_markers_count_only_when_no_other_is_given():
+    for rows in sequences(
+        list(product(["", "<3", ">=2,<3", ">=2.5"], [False, True])), 3
+    ):
+        found = _ranges_in_force((SpecifierSet(r), marked) for r, marked in rows)
+        expected = ranges_told([("", r, marked) for r, marked in rows])
+        assert [allowed(str(r)) for r in found] == expected, rows
 
 
 def registry(name, *dependencies, **extra):
-    url = f"https://example.com/{name}.whl"
     return {
         "name": name,
         "version": "1.0",
         "source": {"registry": "https://pypi.org/simple"},
         "dependencies": list(dependencies),
-        "wheels": [{"url": url}],
+        "wheels": [{"url": f"https://example.com/{name}.whl"}],
         **extra,
     }
 
@@ -102,98 +178,266 @@ FOO = {"name": "foo"}
 A = {"name": "a"}
 B = {"name": "b"}
 WIN = {"marker": "sys_platform == 'win32'"}
+SPECIFIERS = ["", "<3", ">=2,<3"]
 
 
 def consumers(*packages, **lock):
-    return find_consumers({"package": [*packages, registry("foo")], **lock}, "Foo")
+    document = {"package": [*packages, registry("foo")], **lock}
+    before = deepcopy(document)
+    found = find_consumers(document, "Foo")
+    assert document == before
+    return found
 
 
 def test_consumers_are_those_reached_without_a_marker():
     assert find_consumers({}, "foo") == []
-    chain = [registry("a", B), registry("b", FOO)]
-    assert consumers(project(A), *chain) == [served("b")]
-    assert consumers(project(A | WIN), *chain) == []
-    assert consumers(project(A), registry("a", B | WIN), chain[1]) == []
-    assert consumers(project(A), registry("a", FOO | WIN)) == []
-    # A dependency cycle ends.
-    assert consumers(project(A), registry("a", B), registry("b", A, FOO)) == [
-        served("b")
+    # Every way to depend, or not, between the project, two packages and foo,
+    # with cycles.
+    pairs = [
+        (source, target)
+        for source in ("demo", "a", "b")
+        for target in ("a", "b", "foo")
+        if source != target
     ]
+    for kinds in product(["absent", "marked", "plain"], repeat=len(pairs)):
+        edges = dict(zip(pairs, kinds, strict=True))
+        dependencies = {
+            source: [
+                {"name": target} | (WIN if kind == "marked" else {})
+                for (start, target), kind in edges.items()
+                if start == source and kind != "absent"
+            ]
+            for source in ("demo", "a", "b")
+        }
+        plain = {pair for pair, kind in edges.items() if kind == "plain"}
+        paths = {
+            "demo": [set()],
+            "a": [{("demo", "a")}, {("demo", "b"), ("b", "a")}],
+            "b": [{("demo", "b")}, {("demo", "a"), ("a", "b")}],
+        }
+        found = consumers(
+            project(*dependencies["demo"], requires=[FOO]),
+            registry("a", *dependencies["a"]),
+            registry("b", *dependencies["b"]),
+        )
+        assert [c.name for c in found] == [
+            name
+            for name in ("demo", "a", "b")
+            if any(path | {(name, "foo")} <= plain for path in paths[name])
+        ], edges
 
 
 def test_consumers_follow_the_extras_and_versions_an_edge_names():
-    extra = registry("a", **{"optional-dependencies": {"x": [FOO]}})
-    assert consumers(project(A), extra) == []
-    assert consumers(project(A | {"extra": ["x"]}), extra) == [served("a")]
+    places = ["nowhere", "dependencies", "x", "y"]
+    for old, new, version, extras in product(
+        places, places, [None, "1.0", "2.0"], [None, [], ["x"], ["y"], ["x", "y"]]
+    ):
+        packages = [
+            registry(
+                "a",
+                *([FOO] if place == "dependencies" else []),
+                version=number,
+                wheels=[{"url": f"https://example.com/a-{number}.whl"}],
+                **{
+                    "optional-dependencies": {
+                        extra: [FOO] if place == extra else [] for extra in ("x", "y")
+                    }
+                },
+            )
+            for number, place in (("1.0", old), ("2.0", new))
+        ]
+        edge: dict[str, object] = {"name": "a"}
+        if version is not None:
+            edge["version"] = version
+        if extras is not None:
+            edge["extra"] = extras
+        assert consumers(project(edge), *packages) == [
+            Consumer("a", None, f"https://example.com/a-{number}.whl.metadata")
+            for number, place in (("1.0", old), ("2.0", new))
+            if version in (None, number) and place in ("dependencies", *(extras or ()))
+        ], (old, new, version, extras)
 
-    old, new = registry("a", FOO), registry("a") | {"version": "2.0"}
-    assert consumers(project(A | {"version": "1.0"}), old, new) == [served("a")]
-    assert consumers(project(A | {"version": "2.0"}), old, new) == []
 
-
-def test_project_ranges_come_from_the_lock():
-    line = FOO | {"specifier": "<3"}
-    expected = [Consumer("demo", (SpecifierSet("<3"),), None)]
-    assert consumers(project(FOO, requires=[line, A])) == expected
-    # A path dependency records its ranges like the project does.
-    local = registry("a", FOO, metadata={"requires-dist": [line]})
-    assert consumers(project(A), local) == [Consumer("a", (SpecifierSet("<3"),), None)]
-    unbounded = [Consumer("demo", (SpecifierSet(),), None)]
-    assert consumers(project(FOO, requires=[FOO])) == unbounded
-
-    member = project(FOO, requires=[line], source={"editable": "../demo"})
-    assert consumers(member) == []
-    assert consumers(member, manifest={"members": ["demo"]}) == expected
+def test_ranges_of_local_packages_come_from_the_lock():
+    # Where the lock says a package is, and whether that is the project itself.
+    sources = [
+        ({"virtual": "."}, True),
+        ({"editable": "."}, True),
+        ({"editable": "../demo"}, False),
+        ({"directory": "demo"}, False),
+    ]
+    for (source, own), members, specifier in product(
+        sources, [[], ["demo"], ["Demo", "other"], ["other"]], SPECIFIERS
+    ):
+        line = FOO | ({"specifier": specifier} if specifier else {})
+        ranges = (SpecifierSet(specifier),)
+        package = project(FOO, requires=[A | {"specifier": "<1"}, line], source=source)
+        counted = own or "demo" in [m.lower() for m in members]
+        assert consumers(package, manifest={"members": members}) == (
+            [Consumer("demo", ranges, None)] if counted else []
+        ), (source, members)
+        # A path dependency records its ranges like the project does.
+        local = registry("a", FOO, source=source, metadata={"requires-dist": [line]})
+        assert consumers(project(A), local) == [Consumer("a", ranges, None)]
 
 
 def test_project_extras_and_groups_count_unless_they_conflict():
-    line = FOO | {"specifier": "<3"}
-    extra = project(
-        requires=[line | {"marker": "extra == 'x'"}],
-        **{"optional-dependencies": {"x": [FOO]}},
-    )
-    group = project(
-        **{
-            "dev-dependencies": {"dev": [FOO]},
-            "metadata": {"requires-dev": {"dev": [line]}},
-        }
-    )
-    for package in (extra, group):
-        assert consumers(package) == [Consumer("demo", (SpecifierSet("<3"),), None)]
-        assert consumers(package, conflicts=[[]]) == []
-    assert consumers(manifest={"dependency-groups": {"dev": [line]}}) == [
-        Consumer("(dependency-groups)", (SpecifierSet("<3"),), None)
-    ]
+    for specifier, conflicting, marked in product(
+        SPECIFIERS, [False, True], [False, True]
+    ):
+        line = FOO | {"specifier": specifier}
+        edge = FOO | (WIN if marked else {})
+        extra = project(
+            requires=[line | {"marker": "extra == 'x'"}],
+            **{"optional-dependencies": {"x": [edge]}},
+        )
+        group = project(
+            **{
+                "dev-dependencies": {"dev": [edge]},
+                "metadata": {"requires-dev": {"dev": [line]}},
+            }
+        )
+        lock = {"conflicts": [[]]} if conflicting else {}
+        counted = not conflicting and not marked
+        ranges = (SpecifierSet(specifier),)
+        for package in (extra, group):
+            assert consumers(package, **lock) == (
+                [Consumer("demo", ranges, None)] if counted else []
+            )
+        groups = {"dependency-groups": {"dev": [line | edge]}}
+        assert consumers(manifest=groups, **lock) == (
+            [Consumer("(dependency-groups)", ranges, None)] if counted else []
+        )
 
 
 def test_another_override_of_the_target_replaces_declared_ranges():
-    packages = [project(A), registry("a", FOO)]
-    scoped = {"package": A, "dependencies": [FOO]}
-    for override, expected in [
-        (FOO, []),
-        (scoped, []),
-        (B, [served("a")]),
-        (scoped | {"dependencies": [B]}, [served("a")]),
-    ]:
-        assert consumers(*packages, manifest={"overrides": [override]}) == expected
+    # Each row is an override and whether it sets foo.
+    overrides = [
+        (FOO, True),
+        ({"name": "FOO", "specifier": ">=1"}, True),
+        ({"package": A, "dependencies": [B, FOO]}, True),
+        (B, False),
+        ({"package": A, "dependencies": [B]}, False),
+        ({"package": FOO, "dependencies": [B]}, False),
+        ({"package": A}, False),
+    ]
+    for chosen in sequences(overrides, 3):
+        manifest = {"overrides": [override for override, _ in chosen]}
+        expected = [] if any(sets for _, sets in chosen) else [served("a")]
+        packages = [project(A), registry("a", FOO)]
+        assert consumers(*packages, manifest=manifest) == expected, chosen
 
 
-def test_metadata_location_depends_on_how_the_consumer_is_distributed():
-    def only(package, **lock):
-        (consumer,) = consumers(project(A), package, **lock)
-        return consumer
+def test_metadata_is_next_to_the_first_wheel_served_over_https():
+    # Each row is a wheel and where its metadata is served, if it is.
+    wheels = [
+        ({"url": "https://x/1.whl"}, "https://x/1.whl.metadata"),
+        ({"url": "https://x/2.whl"}, "https://x/2.whl.metadata"),
+        ({"url": "http://x/a.whl"}, None),
+        ({"path": "a.whl"}, None),
+    ]
+    for chosen in sequences(wheels, 3):
+        found = [url for _, url in chosen if url is not None]
+        package = registry("a", FOO, wheels=[wheel for wheel, _ in chosen])
+        assert consumers(project(A), package) == [
+            Consumer("a", None, found[0] if found else None)
+        ], chosen
 
-    unknown = Consumer("a", None, None)
-    assert only(registry("a", FOO, wheels=[])) == unknown
-    assert only(registry("a", FOO, wheels=[{"path": "a.whl"}])) == unknown
-    assert only(registry("a", FOO, wheels=[{"url": "http://x/a.whl"}])) == unknown
 
-    static = {"name": "a", "version": "1.0", "requires-dist": ["foo<3"]}
-    for override, expected in [
-        (static, Consumer("a", (SpecifierSet("<3"),), None)),
-        (static | {"version": "2.0"}, served("a")),
-        (static | {"name": "b"}, served("a")),
-        ({"name": "a"}, Consumer("a", (), None)),
-    ]:
-        manifest = {"dependency-metadata": [override]}
-        assert only(registry("a", FOO), manifest=manifest) == expected
+def test_metadata_given_for_a_package_stands_in_for_what_it_declares():
+    # Each row is an entry of dependency-metadata and the ranges it gives for
+    # a 1.0, or None when it is about something else.
+    given = [
+        ({"name": "A", "version": "1.0", "requires-dist": ["foo<3", "b"]}, ["<3"]),
+        ({"name": "a", "requires-dist": ["Foo>=2"]}, [">=2"]),
+        ({"name": "a"}, []),
+        ({"name": "a", "version": "2.0", "requires-dist": ["foo<3"]}, None),
+        ({"name": "b", "version": "1.0", "requires-dist": ["foo<3"]}, None),
+    ]
+    for length in range(3):
+        for chosen in permutations(given, length):
+            stated = [ranges for _, ranges in chosen if ranges is not None]
+            expected = served("a")
+            if stated:
+                expected = Consumer("a", tuple(map(SpecifierSet, stated[0])), None)
+            manifest = {"dependency-metadata": [entry for entry, _ in chosen]}
+            packages = [project(A), registry("a", FOO)]
+            assert consumers(*packages, manifest=manifest) == [expected], chosen
+
+
+def test_a_consumer_tells_the_ranges_it_declares_or_where_they_are_served():
+    line, other = FOO | {"specifier": "<3"}, B | {"specifier": "<1"}
+    grouped = FOO | {"specifier": ">=2"}
+    local = {
+        "requires-dist": [other, line],
+        "requires-dev": {"dev": [grouped], "lint": [other]},
+    }
+    given = {"name": "a", "requires-dist": ["foo<4", "b<1"]}
+    for metadata, override, with_groups in product(
+        (None, {}, local), (None, given, given | {"version": "2.0"}), (False, True)
+    ):
+        package = registry("A") | (
+            {"metadata": metadata} if metadata is not None else {}
+        )
+        manifest = {"dependency-metadata": [override]} if override else {}
+        # What the project gives in the package's place comes first.
+        if override == given:
+            expected = Consumer("A", (SpecifierSet("<4"),), None)
+        elif metadata is None:
+            expected = served("A")
+        elif not metadata:
+            expected = Consumer("A", (), None)
+        else:
+            declared = SpecifierSet("<3,>=2" if with_groups else "<3")
+            expected = Consumer("A", (declared,), None)
+        found = _consumer(package, manifest, "foo", with_groups=with_groups)
+        assert found == expected, (metadata, override, with_groups)
+
+
+def test_an_override_sets_the_target_by_its_name_or_for_a_package():
+    names = [
+        ("foo-bar", True),
+        ("Foo_Bar", True),
+        ("foo", False),
+        ("foo-bar-baz", False),
+    ]
+    for name, sets in names:
+        assert _mentions({"name": name}, "foo-bar") == sets
+        # The package an override is scoped to is not what it sets.
+        assert not _mentions({"package": {"name": name}}, "foo-bar")
+    for chosen in sequences(names, 2):
+        scoped = {
+            "package": {"name": "foo-bar"},
+            "dependencies": [{"name": name} for name, _ in chosen],
+        }
+        assert _mentions(scoped, "foo-bar") == any(sets for _, sets in chosen)
+
+
+def test_the_project_is_what_is_locked_from_its_own_directory():
+    for kind, place in product(
+        ("virtual", "editable", "directory", "registry"), (".", "..", "../demo", "")
+    ):
+        own = kind in ("virtual", "editable") and place == "."
+        assert _is_project({"name": "demo", "source": {kind: place}}) == own
+    assert not _is_project({"name": "demo"})
+
+
+def test_names_are_the_same_in_every_spelling():
+    for name, first, second in product(("Foo", "FOO", "foo"), "-_.", ("-", "_", "--")):
+        assert _name({"name": f"{name}{first}bar{second}x"}) == "foo-bar-x"
+
+
+def test_a_table_that_is_not_there_reads_as_empty():
+    for key, value in product(("a", "b"), ({}, {"x": 1})):
+        assert _table({"a": value}, key) == (value if key == "a" else {})
+
+
+def test_a_list_that_is_not_there_reads_as_empty():
+    for key, size in product(("a", "b"), range(3)):
+        held = [{"x": i} for i in range(size)]
+        parent = {"a": held}
+        found = _tables(parent, key)
+        assert found == (held if key == "a" else [])
+        # The list is the caller's to extend.
+        found.append({})
+        assert parent == {"a": [{"x": i} for i in range(size)]}
