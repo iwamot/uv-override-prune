@@ -72,7 +72,7 @@ def load_targets(pyproject_path: Path | str) -> AuditTargets:
     # uv takes a BOM at the start, which is no TOML.
     text = path.read_text(encoding="utf-8-sig")
     lock_path = path.parent / "uv.lock"
-    lock_text = lock_path.read_text() if lock_path.is_file() else None
+    lock_text = lock_path.read_text(encoding="utf-8") if lock_path.is_file() else None
     return find_targets(text, path.parent, lock_text)
 
 
@@ -107,12 +107,13 @@ def evaluate_entry(
         # A copy that cannot be removed says nothing about the entry.
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             tmp_path = Path(tmp)
-            (tmp_path / "pyproject.toml").write_text(modified_text)
+            copied, locked = tmp_path / "pyproject.toml", tmp_path / "uv.lock"
+            copied.write_text(modified_text, encoding="utf-8")
             if targets.lock_text is not None:
-                (tmp_path / "uv.lock").write_text(targets.lock_text)
+                locked.write_text(targets.lock_text, encoding="utf-8")
             if not _run_uv_lock(tmp_path):
                 return Result(status="error", value="lock failed")
-            lock_doc = tomlkit.parse((tmp_path / "uv.lock").read_text())
+            lock_doc = tomlkit.parse(locked.read_text(encoding="utf-8"))
     except OSError as e:
         return Result(status="error", value=f"(temporary copy failed: {e.strerror})")
 
