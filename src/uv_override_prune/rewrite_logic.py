@@ -6,16 +6,16 @@ untouched lines are preserved.
 
 import glob
 import re
-from collections.abc import MutableMapping
+from collections.abc import Callable, MutableMapping
 from pathlib import Path
 from typing import cast
 
 import tomlkit
 from packaging.requirements import Requirement
 from tomlkit import TOMLDocument
-from tomlkit.items import Array, Table
+from tomlkit.items import Array, InlineTable, Item, Table
 
-from .analyze_logic import is_same_requirement
+from .analyze_logic import is_same_requirement, is_scoped
 
 
 def get_uv_array(doc: TOMLDocument, section_key: str) -> Array:
@@ -23,6 +23,17 @@ def get_uv_array(doc: TOMLDocument, section_key: str) -> Array:
     tool = cast(Table, doc["tool"])
     uv = cast(Table, tool["uv"])
     return cast(Array, uv[section_key])
+
+
+def entry_text(item: Item) -> str:
+    """The text an entry is shown and matched by.
+
+    A string entry is its requirement. A scoped override is a table, so
+    it is kept as written in pyproject.toml.
+    """
+    if isinstance(item, InlineTable):
+        return item.as_string()
+    return str(item)
 
 
 def rewrite_paths(text: str, original_dir: Path) -> str:
@@ -178,8 +189,16 @@ def remove_entries(text: str, by_section: dict[str, list[str]]) -> str:
     for section_key, entries in by_section.items():
         arr = get_uv_array(doc, section_key)
         for entry in entries:
-            arr.remove(entry)
+            del arr[[entry_text(item) for item in arr].index(entry)]
     return tomlkit.dumps(doc)
+
+
+def _is_text(entry: str) -> Callable[[str], bool]:
+    return lambda text: text == entry
+
+
+def _is_requirement(req: Requirement) -> Callable[[str], bool]:
+    return lambda text: is_same_requirement(text, req)
 
 
 def prepare_modified_text(
@@ -190,8 +209,8 @@ def prepare_modified_text(
 ) -> str:
     """Produce pyproject.toml text that `uv lock` can use without `entry`.
 
-    Every element equal to `entry` as a Requirement is removed, not just
-    the first: a duplicated entry must leave no copy behind, or the
+    Every element equal to `entry` as a Requirement is removed, or as text
+    for a scoped override, not just the first: a duplicated entry must leave no copy behind, or the
     remaining copy would keep the bound in force and the natural
     resolution would look as if the entry were redundant.
 
@@ -200,8 +219,8 @@ def prepare_modified_text(
     """
     doc = tomlkit.parse(original_text)
     arr = get_uv_array(doc, section_key)
-    req = Requirement(entry)
-    for item in list(arr):
-        if is_same_requirement(str(item), req):
-            arr.remove(item)
+    same = _is_text(entry) if is_scoped(entry) else _is_requirement(Requirement(entry))
+    for index in reversed(range(len(arr))):
+        if same(entry_text(arr[index])):
+            del arr[index]
     return pin_dynamic_version(rewrite_paths(tomlkit.dumps(doc), original_dir))

@@ -1,0 +1,126 @@
+"""Scoped overrides, against small locks written out here."""
+
+from itertools import product
+
+from enumeration import sequences
+from packaging.requirements import Requirement
+from packaging.version import Version
+
+from uv_override_prune.analyze_logic import Result
+from uv_override_prune.scope_logic import (
+    Scope,
+    combine,
+    depends,
+    is_in_force,
+    missing_extras,
+    read_scope,
+)
+
+SPELLINGS = ["foo-bar", "Foo.Bar", "FOO_BAR"]
+# Where a locked package lists what it depends on.
+KINDS = [
+    lambda edges: {"dependencies": edges},
+    lambda edges: {"optional-dependencies": {"x": edges}},
+    lambda edges: {"dev-dependencies": {"dev": edges}},
+]
+
+
+def scope(name: str, version: str | None = None) -> Scope:
+    return Scope(name, None if version is None else Version(version), ())
+
+
+def test_a_scoped_override_is_read_with_its_package_and_requirements():
+    requirements = ["anyio>=4.0", "h11[x]!=1.*; python_version >= '3.9'"]
+    for listed, version, space in product(
+        sequences(requirements, 2), [None, "1.0", "1.0.0rc1"], ["", " "]
+    ):
+        of = "" if version is None else f', version = "{version}"'
+        quoted = ", ".join(f'"{each}"' for each in listed)
+        entry = (
+            f'{{{space}package = {{name = "httpx"{of}}}, dependencies = [{quoted}]}}'
+        )
+        assert read_scope(entry) == Scope(
+            package="httpx",
+            version=None if version is None else Version(version),
+            requirements=tuple(map(Requirement, listed)),
+        )
+
+
+def test_a_table_that_is_no_scoped_override_is_not_read():
+    for entry in [
+        "{",
+        "{}",
+        '{ package = { name = "x" } }',
+        '{ package = "x", dependencies = [] }',
+        '{ package = { version = "1" }, dependencies = [] }',
+        '{ package = { name = "x", version = "one" }, dependencies = [] }',
+        '{ package = { name = "x" }, dependencies = ["not a requirement"] }',
+        '{ package = { name = "x" }, dependencies = [1] }',
+        "{'package': {'name': 'x'}, 'dependencies': []}",
+    ]:
+        assert read_scope(entry) is None, entry
+
+
+def test_a_scope_is_in_force_when_its_package_is_locked_in_its_version():
+    packages = [
+        {"name": "foo-bar", "version": "1.0"},
+        {"name": "foo-bar", "version": "2.0"},
+        {"name": "foo", "version": "3.0"},
+        {"name": "foo-bar-baz", "version": "3.0"},
+    ]
+    for locked, name in product(sequences(packages, 2), SPELLINGS):
+        lock = {"package": locked}
+        versions = {p["version"] for p in locked if p["name"] == "foo-bar"}
+        assert is_in_force(scope(name), lock) == bool(versions)
+        assert is_in_force(scope(name, "1.0.0"), lock) == ("1.0" in versions)
+        assert not is_in_force(scope(name, "3.0"), lock)
+    assert not is_in_force(scope("foo"), {})
+
+
+def test_a_package_depends_on_what_each_of_its_locked_versions_lists():
+    for kind, name, target in product(KINDS, SPELLINGS, SPELLINGS):
+        needs = [{"name": "other"}, {"name": "foo-bar", "marker": "x"}]
+        one = {"name": "foo-bar", "version": "1.0", **kind(needs)}
+        two = {"name": "foo-bar", "version": "2.0", **kind([{"name": "foo"}])}
+        apart = {"name": "apart", "version": "1.0", **kind(needs)}
+        assert depends(scope(name), {"package": [one]}, target)
+        assert not depends(scope(name), {"package": [two, apart]}, target)
+        both = {"package": [one, two]}
+        assert not depends(scope(name), both, target)
+        assert depends(scope(name, "1"), both, target)
+        assert not depends(scope(name, "2"), both, target)
+
+
+def test_the_extras_of_an_entry_are_missing_unless_some_package_asks_for_them():
+    extras = ["http2", "Zs.Td", "brotli"]
+    for kind, wanted, asked in product(
+        KINDS, sequences(extras, 2), sequences(extras, 2)
+    ):
+        listed = f"[{','.join(wanted)}]" if wanted else ""
+        spelled = [extra.lower().replace(".", "-") for extra in asked]
+        edges = [{"name": "foo-bar", "extra": [extra]} for extra in spelled]
+        lock = {
+            "package": [
+                {"name": "a", **kind([{"name": "foo-bar"}, *edges])},
+                {
+                    "name": "b",
+                    **kind([{"name": "other", "extra": ["http2", "brotli"]}]),
+                },
+            ]
+        }
+        for name in SPELLINGS:
+            missing = missing_extras(Requirement(f"{name}{listed}>=1"), lock)
+            assert missing == sorted(set(wanted) - set(asked))
+
+
+def test_a_scoped_override_goes_only_when_all_in_it_would():
+    order = ["keep", "error", "skip", "prune"]
+    for statuses in sequences(order, 3):
+        judged = [(f"p{i}", Result(s, f"v{i}")) for i, s in enumerate(statuses)]
+        verdict = combine(judged)
+        if not statuses:
+            assert verdict == Result("skip", "(scoped)")
+            continue
+        first = min(statuses, key=order.index)
+        told = [f"p{i} v{i}" for i, s in enumerate(statuses) if s == first]
+        assert verdict == Result(first, ", ".join(told))

@@ -81,11 +81,28 @@ def test_the_range_from_the_next_release_starts_past_everything_in_this_one():
 
 def test_every_upper_bound_of_an_entry_has_a_range_beyond_it():
     for chosen in sequences([*BOUNDS, *LOWER_BOUNDS], 2):
-        beyond = ranges_beyond(SpecifierSet(",".join(chosen)))
+        beyond = ranges_beyond(SpecifierSet(",".join(chosen)), [Version("0")])
         # The bounds of an entry are a set, in no order.
         assert {frozenset(allowed(str(b))) for b in beyond} == {
             frozenset(above(bound)) for bound in chosen if bound in BOUNDS
         }, chosen
+
+
+def test_an_excluded_version_is_beyond_while_a_lower_one_is_resolved():
+    known = [v for v in VERSIONS if v.local is None]
+    for version in ["2.5", "2.5.0", "2.6rc1", "3.0", "2.*", "2.5.*", "1!3.*"]:
+        prefix = Version(version.removesuffix(".*"))
+        # More of a series that is excluded is above each version of it.
+        series = allowed(f"=={version}") if version.endswith(".*") else set()
+        lower = {v for v in known if v < prefix} | series
+        excluded = [SpecifierSet(f"=={version}")]
+        alone, limited = SpecifierSet(f"!={version}"), SpecifierSet(f"!={version},<4")
+        for resolved in ([], *([v] for v in known), known[:2], known[-2:], known):
+            beyond = ranges_beyond(alone, resolved)
+            assert beyond == (excluded if lower & set(resolved) else [])
+            # It adds to what the other limits of an entry rule out.
+            both = ranges_beyond(limited, resolved)
+            assert set(both) == {*beyond, SpecifierSet(">=4.dev0")}
 
 
 def test_a_range_is_reachable_unless_all_declared_ranges_stay_out_of_it():

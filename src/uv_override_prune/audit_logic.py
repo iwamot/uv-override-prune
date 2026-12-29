@@ -8,10 +8,9 @@ from pathlib import Path
 import tomlkit
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
-from tomlkit.items import InlineTable, Item
 
 from .analyze_logic import Result
-from .rewrite_logic import dynamic_build_fields, get_uv_array
+from .rewrite_logic import dynamic_build_fields, entry_text, get_uv_array
 
 FIELDS = ("override-dependencies", "constraint-dependencies")
 
@@ -111,7 +110,7 @@ def find_targets(text: str, base_dir: Path, lock_text: str | None) -> AuditTarge
             arr = get_uv_array(doc, section)
         except (KeyError, TypeError):
             continue
-        sections.append((section, tuple(_entry_text(e) for e in arr)))
+        sections.append((section, tuple(entry_text(e) for e in arr)))
 
     return AuditTargets(
         text=text,
@@ -121,24 +120,13 @@ def find_targets(text: str, base_dir: Path, lock_text: str | None) -> AuditTarge
     )
 
 
-def _entry_text(item: Item) -> str:
-    """The text an entry is shown and matched by.
-
-    A string entry is its requirement. A scoped override is a table, so
-    it is kept as written in pyproject.toml.
-    """
-    if isinstance(item, InlineTable):
-        return item.as_string()
-    return str(item)
-
-
 def judge_upper_bound(
     resolved: Sequence[Version],
     beyond: Sequence[SpecifierSet],
     failed: Sequence[str],
     unavailable: Sequence[str],
 ) -> Result | None:
-    """Why an entry cannot be pruned for its upper bound; None when it can.
+    """Why an entry cannot be pruned for what it rules out; None when it can.
 
     `beyond` is what is past the bound and still reachable without the entry.
     `failed` and `unavailable` name the packages whose ranges are not known,
@@ -152,4 +140,7 @@ def judge_upper_bound(
     if unavailable:
         return Result("skip", f"(no metadata: {', '.join(unavailable)})")
     versions = ", ".join(str(v) for v in sorted(set(resolved)))
+    # Only a version that `!=` excludes gives a range of that one version.
+    if all(s.operator == "==" for b in beyond for s in b):
+        return Result("keep", f"{versions} (may reach an excluded version later)")
     return Result("keep", f"{versions} (may go past the upper bound later)")

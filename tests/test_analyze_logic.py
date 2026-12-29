@@ -82,9 +82,19 @@ def test_classification_shows_what_pruning_would_lower():
         assert kept == Result("keep", "0.8"), case
 
 
-def test_only_entries_that_limit_versions_from_below_or_above_are_supported():
-    limits = [">=1.0", ">1.0", "<=2.0", "<2.0", "==1.5", "==1.*", "~=1.0"]
-    others = ["!=1.5", "!=1.*", "===1.5"]
+def test_only_entries_that_compare_versions_are_supported():
+    limits = [
+        ">=1.0",
+        ">1.0",
+        "<=2.0",
+        "<2.0",
+        "==1.5",
+        "==1.*",
+        "~=1.0",
+        "!=1.5",
+        "!=1.*",
+    ]
+    others = ["===1.5"]
     for extra, chosen in product(["", "[a]"], sequences(limits + others, 3)):
         req = Requirement(f"foo{extra}{','.join(chosen)}")
         supported = bool(chosen) and not set(chosen) & set(others)
@@ -107,17 +117,15 @@ def test_an_entry_is_locked_unless_something_says_that_would_not_judge_it():
         [False, True],
     ):
         reasons = [
-            "(unsupported-specifier)" if specifier in ("!=3", "===3", "") else None,
+            "(unsupported-specifier)" if specifier in ("===3", "") else None,
             "(has-marker)" if marker else None,
             "(dynamic-metadata)" if needs_build else None,
         ]
         told = [Result("skip", reason) for reason in reasons if reason]
         verdict = judge_unlocked(f"idna{specifier}{marker}", needs_build=needs_build)
         assert verdict == (told[0] if told else None)
-    scoped = '{ package = { name = "requests" }, dependencies = ["idna>=3"] }'
     for needs_build in (False, True):
         for entry, verdict in {
-            scoped: Result("skip", "(scoped)"),
             "not a requirement": Result("error", "parse error"),
             "": Result("error", "parse error"),
         }.items():

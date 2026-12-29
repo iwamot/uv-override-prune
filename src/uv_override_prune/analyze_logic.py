@@ -31,21 +31,20 @@ def is_scoped(entry: str) -> bool:
 
 
 def is_supported(req: Requirement) -> bool:
-    """True if the specifier only limits the versions from below or above.
+    """True if the specifier says which versions are allowed by their order.
 
-    `!=` punches a hole in the range instead, and `===` compares text.
+    `===` compares text instead.
     """
     ops = {spec.operator for spec in req.specifier}
-    return bool(ops) and ops <= {">=", ">", "<=", "<", "==", "~="}
+    return bool(ops) and ops <= {">=", ">", "<=", "<", "==", "~=", "!="}
 
 
 def judge_unlocked(entry: str, *, needs_build: bool) -> Result | None:
     """The verdict of an entry that no lock could judge; None for the others.
 
     `needs_build` tells that uv can lock the project only by building it.
+    A scoped override is judged by each requirement in it.
     """
-    if is_scoped(entry):
-        return Result(status="skip", value="(scoped)")
     try:
         req = Requirement(entry)
     except InvalidRequirement:

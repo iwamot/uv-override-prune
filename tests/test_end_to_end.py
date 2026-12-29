@@ -173,6 +173,10 @@ def test_audit_prunes_upper_bounds_only_when_something_else_enforces_them(tmp_pa
         ("requests==2.32.3", "certifi<9999", "keep", "upper bound later)"),
         ("requests==2.28.0", "urllib3>=1.26,<3", "prune", ""),
         ("urllib3<3", "urllib3<3", "prune", ""),
+        ("requests==2.32.3", "urllib3!=2.0", "prune", ""),
+        ("requests==2.32.3", "urllib3!=3.0", "prune", ""),
+        ("requests==2.32.3", "certifi!=9999", "keep", "excluded version later)"),
+        ("requests==2.32.3", "requests[socks]>=2", "keep", "the extra socks)"),
     ]
     for index, (dependency, entry, status, suffix) in enumerate(cases):
         project = tmp_path / str(index)
