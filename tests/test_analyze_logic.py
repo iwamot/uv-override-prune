@@ -14,6 +14,7 @@ from uv_override_prune.analyze_logic import (
     is_same_requirement,
     is_scoped,
     is_supported,
+    judge_unlocked,
 )
 
 # Minors 9 and 10 put a release whose text sorts the other way from its
@@ -96,6 +97,31 @@ SPELLINGS = [
     ("flask-login", "Flask_Login", "flask.login"),
     ("ruamel-yaml", "ruamel.yaml", "RUAMEL_YAML"),
 ]
+
+
+def test_an_entry_is_locked_unless_something_says_that_would_not_judge_it():
+    # The first that holds is the one that is told.
+    for specifier, marker, needs_build in product(
+        [">=3", "~=3.1", ">=3,<4", "!=3", "===3", ""],
+        ["", "; python_version >= '3'"],
+        [False, True],
+    ):
+        reasons = [
+            "(unsupported-specifier)" if specifier in ("!=3", "===3", "") else None,
+            "(has-marker)" if marker else None,
+            "(dynamic-metadata)" if needs_build else None,
+        ]
+        told = [Result("skip", reason) for reason in reasons if reason]
+        verdict = judge_unlocked(f"idna{specifier}{marker}", needs_build=needs_build)
+        assert verdict == (told[0] if told else None)
+    scoped = '{ package = { name = "requests" }, dependencies = ["idna>=3"] }'
+    for needs_build in (False, True):
+        for entry, verdict in {
+            scoped: Result("skip", "(scoped)"),
+            "not a requirement": Result("error", "parse error"),
+            "": Result("error", "parse error"),
+        }.items():
+            assert judge_unlocked(entry, needs_build=needs_build) == verdict
 
 
 def test_lock_lookup_returns_matching_forks_in_their_original_order():

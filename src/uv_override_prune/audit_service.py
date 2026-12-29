@@ -13,7 +13,7 @@ from http.client import HTTPException
 from pathlib import Path
 
 import tomlkit
-from packaging.requirements import InvalidRequirement, Requirement
+from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import Version
 
@@ -22,8 +22,7 @@ from .analyze_logic import (
     classify,
     duplicate_indexes,
     find_resolved_versions,
-    is_scoped,
-    is_supported,
+    judge_unlocked,
 )
 from .audit_logic import (
     AuditReport,
@@ -90,22 +89,9 @@ def evaluate_entry(
     verdict matches what `uv lock` does after `--fix` in the real project
     rather than a from-scratch resolution that upgrades everything.
     """
-    if is_scoped(entry):
-        return Result(status="skip", value="(scoped)")
-
-    try:
-        req = Requirement(entry)
-    except InvalidRequirement:
-        return Result(status="error", value="parse error")
-
-    if not is_supported(req):
-        return Result(status="skip", value="(unsupported-specifier)")
-
-    if req.marker is not None:
-        return Result(status="skip", value="(has-marker)")
-
-    if targets.needs_build:
-        return Result(status="skip", value="(dynamic-metadata)")
+    unlocked = judge_unlocked(entry, needs_build=targets.needs_build)
+    if unlocked is not None:
+        return unlocked
 
     modified_text = prepare_modified_text(
         targets.text,
@@ -127,6 +113,7 @@ def evaluate_entry(
     except OSError as e:
         return Result(status="error", value=f"(temporary copy failed: {e.strerror})")
 
+    req = Requirement(entry)
     resolved = find_resolved_versions(lock_doc, req.name)
     installed = find_resolved_versions(targets.lock_doc, req.name)
     result = classify(req, resolved, installed)
