@@ -10,7 +10,7 @@ from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 from tomlkit.exceptions import ParseError
 
-from .analyze_logic import Result
+from .analyze_logic import Result, find_resolved_versions, is_scoped, judge_unlocked
 
 Table = Mapping[str, object]
 
@@ -51,9 +51,41 @@ def read_scope(entry: str) -> Scope | None:
         return None
 
 
+def read_entry(entry: str, *, needs_build: bool) -> Requirement | Scope | Result:
+    """What an entry asks for, or its verdict when no lock could judge it.
+
+    A scoped override gets the first verdict that one of its requirements has.
+    """
+    if not is_scoped(entry):
+        verdict = judge_unlocked(entry, needs_build=needs_build)
+        return Requirement(entry) if verdict is None else verdict
+    scope = read_scope(entry)
+    if scope is None:
+        return Result("skip", "(scoped)")
+    for req in scope.requirements:
+        verdict = judge_unlocked(str(req), needs_build=needs_build)
+        if verdict is not None:
+            return verdict
+    return scope
+
+
 def is_in_force(scope: Scope, lock_doc: Table) -> bool:
     """Whether the package that a scoped override is for is locked."""
     return any(True for _ in _scoped_to(scope, lock_doc))
+
+
+def judge_unused(scope: Scope, lock_doc: Table, installed: Table) -> Result | None:
+    """The verdict of a scoped override that is not in force; None for others.
+
+    `lock_doc` is the resolution without the entry, where the project itself
+    has a placeholder for a dynamic version. `installed` is what the project
+    locks now, and has no version for it.
+    """
+    if is_in_force(scope, lock_doc):
+        return None
+    if find_resolved_versions(installed, scope.package) is None:
+        return Result("skip", "(dynamic-metadata)")
+    return Result("prune", "(unused)")
 
 
 def depends(scope: Scope, lock_doc: Table, target: str) -> bool:
@@ -93,7 +125,10 @@ def _scoped_to(scope: Scope, lock_doc: Table) -> Iterator[Table]:
     for package in _tables(lock_doc, "package"):
         if _same(package["name"], scope.package) and (
             scope.version is None
-            or scope.version == Version(str(package.get("version", "0")))
+            # A local package that declares its version dynamic has none in
+            # uv.lock. It may be the one, so the override may be in force.
+            or "version" not in package
+            or scope.version == Version(str(package["version"]))
         ):
             yield package
 

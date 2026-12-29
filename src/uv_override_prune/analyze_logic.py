@@ -94,8 +94,9 @@ def duplicate_indexes(entries: Sequence[str]) -> frozenset[int]:
 
 def classify(
     req: Requirement,
-    resolved: Sequence[Version],
-    installed: Sequence[Version] = (),
+    resolved: Sequence[Version] | None,
+    installed: Sequence[Version] | None = (),
+    missing_extras: Sequence[str] = (),
 ) -> Result:
     """Decide redundant/needed status given a Requirement and resolved Versions.
 
@@ -108,28 +109,41 @@ def classify(
 
     `installed` is what the project locks now. When removing the entry
     would lower it, the value shows both sides.
+
+    Either is None when a version in it is not known. The project itself is
+    resolved with a placeholder in place of a dynamic version, so only
+    `installed` tells that about it.
+
+    `missing_extras` are those of the entry that nothing else asks for, so
+    removing it would remove what they install.
     """
+    if resolved is None or installed is None:
+        return Result(status="skip", value="(dynamic-metadata)")
     if not resolved:
         return Result(status="prune", value="(unused)")
     unsatisfied = [
         v for v in resolved if not req.specifier.contains(str(v), prereleases=True)
     ]
     if unsatisfied:
-        return Result(status="keep", value=_join_versions(unsatisfied))
-    value = _join_versions(resolved)
+        return Result(status="keep", value=join_versions(unsatisfied))
+    value = join_versions(resolved)
     if installed and (min(resolved) < min(installed) or max(resolved) < max(installed)):
-        value = f"{_join_versions(installed)} -> {value} (downgrade)"
+        value = f"{join_versions(installed)} -> {value} (downgrade)"
+    if missing_extras:
+        value = f"{value} (adds the extra {', '.join(missing_extras)})"
+        return Result(status="keep", value=value)
     return Result(status="prune", value=value)
 
 
-def _join_versions(versions: Sequence[Version]) -> str:
+def join_versions(versions: Sequence[Version]) -> str:
+    """The versions as one text, each once and from the lowest."""
     return ", ".join(str(v) for v in sorted(set(versions)))
 
 
 def find_resolved_versions(
     lock_doc: Mapping[str, object],
     pkg: str,
-) -> list[Version]:
+) -> list[Version] | None:
     """Find every resolved version of `pkg` in a parsed uv.lock document.
 
     A package appears once per fork it was resolved differently in, so
@@ -137,11 +151,17 @@ def find_resolved_versions(
     lock order. `lock_doc` may be a plain dict or a tomlkit TOMLDocument;
     only the Mapping protocol is used. Package names are normalised per
     PEP 503.
+
+    None when one of them has no version recorded, as for a workspace
+    member that declares its version dynamic: only a build tells it.
     """
     target = canonicalize_name(pkg)
     packages = cast(list[Mapping[str, object]], lock_doc.get("package", []))
-    return [
-        Version(str(entry.get("version", "")))
+    found = [
+        entry
         for entry in packages
         if canonicalize_name(str(entry.get("name", ""))) == target
     ]
+    if any("version" not in entry for entry in found):
+        return None
+    return [Version(str(entry["version"])) for entry in found]

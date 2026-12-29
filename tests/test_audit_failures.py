@@ -293,11 +293,6 @@ def test_a_requirement_is_judged_by_the_lock_and_what_could_be_read():
 
     # What needs no metadata.
     lock_doc = tomlkit.parse(LOCKED)
-    extra = _judge_locked(TARGETS, Requirement("idna[all]>=3"), lock_doc)
-    assert (extra.status, extra.value.split(" ", 1)[1]) == (
-        "keep",
-        "(adds the extra all)",
-    )
     assert _judge_locked(TARGETS, Requirement("idna!=1"), lock_doc).status == "prune"
 
 

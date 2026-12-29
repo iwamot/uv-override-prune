@@ -12,7 +12,9 @@ from uv_override_prune.scope_logic import (
     combine,
     depends,
     is_in_force,
+    judge_unused,
     missing_extras,
+    read_entry,
     read_scope,
 )
 
@@ -61,6 +63,38 @@ def test_a_table_that_is_no_scoped_override_is_not_read():
         assert read_scope(entry) is None, entry
 
 
+# Each row is a requirement and why no lock could judge it, if none could.
+REQUIREMENTS = [
+    ("anyio>=4.0", None),
+    ("h11[x]!=1.*", None),
+    ("idna===3", "(unsupported-specifier)"),
+    ("sniffio", "(unsupported-specifier)"),
+    ("anyio>=4.0; python_version >= '3.9'", "(has-marker)"),
+]
+
+
+def test_an_entry_is_read_unless_no_lock_could_judge_one_of_its_requirements():
+    for needs_build in (False, True):
+        for entry, reason in REQUIREMENTS:
+            reason = reason or ("(dynamic-metadata)" if needs_build else None)
+            read = read_entry(entry, needs_build=needs_build)
+            assert read == (Result("skip", reason) if reason else Requirement(entry))
+        for rows in sequences(REQUIREMENTS, 2):
+            listed = ", ".join(f'"{entry}"' for entry, _ in rows)
+            table = f'{{ package = {{ name = "httpx" }}, dependencies = [{listed}] }}'
+            reasons = [
+                reason or ("(dynamic-metadata)" if needs_build else None)
+                for _, reason in rows
+            ]
+            told = [Result("skip", reason) for reason in reasons if reason]
+            scope = Scope("httpx", None, tuple(Requirement(e) for e, _ in rows))
+            read = read_entry(table, needs_build=needs_build)
+            assert read == (told[0] if told else scope), table
+        invalid = read_entry("not a requirement", needs_build=needs_build)
+        assert invalid == Result("error", "parse error")
+        assert read_entry("{}", needs_build=needs_build) == Result("skip", "(scoped)")
+
+
 def test_a_scope_is_in_force_when_its_package_is_locked_in_its_version():
     packages = [
         {"name": "foo-bar", "version": "1.0"},
@@ -75,6 +109,43 @@ def test_a_scope_is_in_force_when_its_package_is_locked_in_its_version():
         assert is_in_force(scope(name, "1.0.0"), lock) == ("1.0" in versions)
         assert not is_in_force(scope(name, "3.0"), lock)
     assert not is_in_force(scope("foo"), {})
+
+
+def test_a_scope_may_be_for_a_package_whose_version_is_not_recorded():
+    # uv.lock has no version for a local package that declares it dynamic.
+    member = {"name": "foo-bar", "source": {"editable": "packages/foo"}}
+    other = {"name": "foo-bar", "version": "9.0", "dependencies": [{"name": "x"}]}
+    for kind, version, name, needed in product(
+        KINDS, (None, "0", "1.0"), SPELLINGS, (False, True)
+    ):
+        of = scope(name, version)
+        edges = [{"name": "x"}] if needed else []
+        lock = {"package": [other, {**member, **kind(edges)}]}
+        assert is_in_force(of, lock)
+        assert depends(of, lock, "x") == needed
+    assert not is_in_force(scope("foo", "1.0"), {"package": [member]})
+
+
+def test_a_scope_is_unused_only_when_its_version_is_known_not_to_be_locked():
+    # The project itself is locked with a placeholder for a dynamic version,
+    # and has none in its own lock.
+    dynamic = {"name": "foo-bar", "source": {"virtual": "."}}
+    static = dynamic | {"version": "0.0.0"}
+    other = {"name": "other", "source": {"virtual": "."}}
+    unused, unknown = Result("prune", "(unused)"), Result("skip", "(dynamic-metadata)")
+    for name in SPELLINGS:
+        for version, locked, before, verdict in [
+            (None, [static], [dynamic], None),
+            ("0.0.0", [static], [static], None),
+            ("1.2", [static], [dynamic], unknown),
+            ("1.2", [static], [static], unused),
+            ("1.2", [other], [other], unused),
+            (None, [other], [], unused),
+        ]:
+            found = judge_unused(
+                scope(name, version), {"package": locked}, {"package": before}
+            )
+            assert found == verdict, (version, locked, before)
 
 
 def test_a_package_depends_on_what_each_of_its_locked_versions_lists():

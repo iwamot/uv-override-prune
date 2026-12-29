@@ -7,13 +7,13 @@ from packaging.version import Version
 
 from uv_override_prune.analyze_logic import (
     Result,
-    _join_versions,
     classify,
     duplicate_indexes,
     find_resolved_versions,
     is_same_requirement,
     is_scoped,
     is_supported,
+    join_versions,
     judge_unlocked,
 )
 
@@ -80,6 +80,30 @@ def test_classification_shows_what_pruning_would_lower():
         # A version below the bound decides alone, whatever is installed.
         kept = classify(req, versions([(0, 8), *resolved]), versions(installed))
         assert kept == Result("keep", "0.8"), case
+
+
+def test_nothing_is_decided_on_a_version_that_is_not_known():
+    known = [None, [], [Version("0.8")], [Version("1.0")], [Version("9")]]
+    for resolved, installed, extras in product(known, known, ([], ["x"])):
+        result = classify(Requirement("foo[x]>=0.9,<3"), resolved, installed, extras)
+        unknown = result == Result("skip", "(dynamic-metadata)")
+        assert unknown == (resolved is None or installed is None)
+
+
+def test_an_entry_is_kept_for_the_extras_that_nothing_else_asks_for():
+    req = Requirement("foo[x,y]>=1")
+    versions = [Version("0.9"), Version("1.0"), Version("2.0")]
+    for resolved, installed, extras in product(
+        sequences(versions, 2), sequences(versions, 2), sequences(["x", "y"], 2)
+    ):
+        alone = classify(req, resolved, installed)
+        result = classify(req, resolved, installed, extras)
+        # A package that is not locked has no use for its extras.
+        if extras and resolved and alone.status == "prune":
+            told = f"{alone.value} (adds the extra {', '.join(extras)})"
+            assert result == Result("keep", told)
+        else:
+            assert result == alone
 
 
 def test_only_entries_that_compare_versions_are_supported():
@@ -176,6 +200,26 @@ def test_lock_lookup_returns_matching_forks_in_their_original_order():
             assert find_resolved_versions(document, "missing-" + spellings[0]) == []
 
 
+def test_a_version_that_the_lock_does_not_record_leaves_the_versions_unknown():
+    # uv.lock has no version for a local package that declares it dynamic.
+    packages = [
+        {"name": "foo", "version": "1.0"},
+        {"name": "foo", "version": "2.0"},
+        {"name": "foo", "source": {"editable": "packages/foo"}},
+        {"name": "bar", "source": {"editable": "packages/bar"}},
+        {"name": "bar", "version": "3.0"},
+    ]
+    for chosen in sequences(packages, 3):
+        for name in ("foo", "bar"):
+            named = [p for p in chosen if p["name"] == name]
+            recorded = [Version(str(p["version"])) for p in named if "version" in p]
+            found = find_resolved_versions({"package": chosen}, name)
+            if len(recorded) < len(named):
+                assert found is None, chosen
+            else:
+                assert found == recorded, chosen
+
+
 DUPLICATE_TEMPLATES = [
     ("base", "{name}>={version}.0"),
     ("base", "{alias} >= {version}.0.0"),
@@ -244,7 +288,7 @@ def test_the_same_requirement_is_recognised_in_any_spelling():
 
 def test_versions_are_listed_once_each_from_the_lowest():
     for releases in sequences(RELEASES, 3):
-        listed = _join_versions([Version(f"{a}.{b}") for a, b in releases])
+        listed = join_versions([Version(f"{a}.{b}") for a, b in releases])
         read = [tuple(map(int, v.split("."))) for v in listed.split(", ") if v]
         assert set(read) == set(releases)
         assert all(low < high for low, high in pairwise(read))
