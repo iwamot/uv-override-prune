@@ -300,6 +300,14 @@ def test_a_requirement_is_judged_by_the_lock_and_what_could_be_read():
     )
     assert _judge_locked(TARGETS, Requirement("idna!=1"), lock_doc).status == "prune"
 
+    # A version that either lock does not record is not known.
+    unrecorded = '[[package]]\nname = "demo"\nsource = { virtual = "." }\n'
+    recorded = unrecorded.replace("source", 'version = "0.0.0"\nsource')
+    for before, after in [(unrecorded, unrecorded), (unrecorded, recorded)]:
+        targets = AuditTargets("", Path("/project"), before, ())
+        verdict = _judge_locked(targets, Requirement("demo>=0"), tomlkit.parse(after))
+        assert verdict == Verdict("skip", "(dynamic-metadata)")
+
 
 # Entries for packages that requests needs, each with why it is not to be
 # pruned for its upper bound: requests declares urllib3<3 and any certifi.

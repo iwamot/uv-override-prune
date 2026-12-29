@@ -10,7 +10,7 @@ from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 from tomlkit.exceptions import ParseError
 
-from .analyze_logic import Result
+from .analyze_logic import Result, find_resolved_versions
 
 Table = Mapping[str, object]
 
@@ -56,6 +56,20 @@ def is_in_force(scope: Scope, lock_doc: Table) -> bool:
     return any(True for _ in _scoped_to(scope, lock_doc))
 
 
+def judge_unused(scope: Scope, lock_doc: Table, installed: Table) -> Result | None:
+    """The verdict of a scoped override that is not in force; None for others.
+
+    `lock_doc` is the resolution without the entry, where the project itself
+    has a placeholder for a dynamic version. `installed` is what the project
+    locks now, and has no version for it.
+    """
+    if is_in_force(scope, lock_doc):
+        return None
+    if find_resolved_versions(installed, scope.package) is None:
+        return Result("skip", "(dynamic-metadata)")
+    return Result("prune", "(unused)")
+
+
 def depends(scope: Scope, lock_doc: Table, target: str) -> bool:
     """Whether every locked version of the scope's package needs `target`."""
     return all(
@@ -93,7 +107,10 @@ def _scoped_to(scope: Scope, lock_doc: Table) -> Iterator[Table]:
     for package in _tables(lock_doc, "package"):
         if _same(package["name"], scope.package) and (
             scope.version is None
-            or scope.version == Version(str(package.get("version", "0")))
+            # A local package that declares its version dynamic has none in
+            # uv.lock. It may be the one, so the override may be in force.
+            or "version" not in package
+            or scope.version == Version(str(package["version"]))
         ):
             yield package
 

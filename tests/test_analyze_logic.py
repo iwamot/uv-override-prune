@@ -176,6 +176,26 @@ def test_lock_lookup_returns_matching_forks_in_their_original_order():
             assert find_resolved_versions(document, "missing-" + spellings[0]) == []
 
 
+def test_a_version_that_the_lock_does_not_record_leaves_the_versions_unknown():
+    # uv.lock has no version for a local package that declares it dynamic.
+    packages = [
+        {"name": "foo", "version": "1.0"},
+        {"name": "foo", "version": "2.0"},
+        {"name": "foo", "source": {"editable": "packages/foo"}},
+        {"name": "bar", "source": {"editable": "packages/bar"}},
+        {"name": "bar", "version": "3.0"},
+    ]
+    for chosen in sequences(packages, 3):
+        for name in ("foo", "bar"):
+            named = [p for p in chosen if p["name"] == name]
+            recorded = [Version(str(p["version"])) for p in named if "version" in p]
+            found = find_resolved_versions({"package": chosen}, name)
+            if len(recorded) < len(named):
+                assert found is None, chosen
+            else:
+                assert found == recorded, chosen
+
+
 DUPLICATE_TEMPLATES = [
     ("base", "{name}>={version}.0"),
     ("base", "{alias} >= {version}.0.0"),

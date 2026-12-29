@@ -40,7 +40,7 @@ from .bounds_logic import (
 )
 from .fetch_service import fetch_metadata
 from .rewrite_logic import prepare_modified_text, remove_entries
-from .scope_logic import combine, depends, is_in_force, missing_extras, read_scope
+from .scope_logic import combine, depends, judge_unused, missing_extras, read_scope
 
 
 def _run_uv_lock(project_dir: Path) -> bool:
@@ -122,8 +122,9 @@ def evaluate_entry(
 
     if scope is None:
         return _judge_locked(targets, Requirement(entry), lock_doc)
-    if not is_in_force(scope, lock_doc):
-        return Result(status="prune", value="(unused)")
+    unused = judge_unused(scope, lock_doc, targets.lock_doc)
+    if unused is not None:
+        return unused
     return combine(
         [
             (
@@ -143,6 +144,10 @@ def _judge_locked(
     """Judge `req` by `lock_doc`, the resolution without it."""
     resolved = find_resolved_versions(lock_doc, req.name)
     installed = find_resolved_versions(targets.lock_doc, req.name)
+    # The project itself is locked with a placeholder in place of a dynamic
+    # version, so only its own lock tells that the version is not known.
+    if resolved is None or installed is None:
+        return Result("skip", "(dynamic-metadata)")
     result = classify(req, resolved, installed)
     extras = missing_extras(req, lock_doc) if resolved else []
     if result.status == "prune" and extras:

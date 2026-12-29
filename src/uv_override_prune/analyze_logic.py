@@ -129,7 +129,7 @@ def _join_versions(versions: Sequence[Version]) -> str:
 def find_resolved_versions(
     lock_doc: Mapping[str, object],
     pkg: str,
-) -> list[Version]:
+) -> list[Version] | None:
     """Find every resolved version of `pkg` in a parsed uv.lock document.
 
     A package appears once per fork it was resolved differently in, so
@@ -137,11 +137,17 @@ def find_resolved_versions(
     lock order. `lock_doc` may be a plain dict or a tomlkit TOMLDocument;
     only the Mapping protocol is used. Package names are normalised per
     PEP 503.
+
+    None when one of them has no version recorded, as for a workspace
+    member that declares its version dynamic: only a build tells it.
     """
     target = canonicalize_name(pkg)
     packages = cast(list[Mapping[str, object]], lock_doc.get("package", []))
-    return [
-        Version(str(entry.get("version", "")))
+    found = [
+        entry
         for entry in packages
         if canonicalize_name(str(entry.get("name", ""))) == target
     ]
+    if any("version" not in entry for entry in found):
+        return None
+    return [Version(str(entry["version"])) for entry in found]

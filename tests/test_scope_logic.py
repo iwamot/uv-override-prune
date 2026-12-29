@@ -12,6 +12,7 @@ from uv_override_prune.scope_logic import (
     combine,
     depends,
     is_in_force,
+    judge_unused,
     missing_extras,
     read_scope,
 )
@@ -75,6 +76,43 @@ def test_a_scope_is_in_force_when_its_package_is_locked_in_its_version():
         assert is_in_force(scope(name, "1.0.0"), lock) == ("1.0" in versions)
         assert not is_in_force(scope(name, "3.0"), lock)
     assert not is_in_force(scope("foo"), {})
+
+
+def test_a_scope_may_be_for_a_package_whose_version_is_not_recorded():
+    # uv.lock has no version for a local package that declares it dynamic.
+    member = {"name": "foo-bar", "source": {"editable": "packages/foo"}}
+    other = {"name": "foo-bar", "version": "9.0", "dependencies": [{"name": "x"}]}
+    for kind, version, name, needed in product(
+        KINDS, (None, "0", "1.0"), SPELLINGS, (False, True)
+    ):
+        of = scope(name, version)
+        edges = [{"name": "x"}] if needed else []
+        lock = {"package": [other, {**member, **kind(edges)}]}
+        assert is_in_force(of, lock)
+        assert depends(of, lock, "x") == needed
+    assert not is_in_force(scope("foo", "1.0"), {"package": [member]})
+
+
+def test_a_scope_is_unused_only_when_its_version_is_known_not_to_be_locked():
+    # The project itself is locked with a placeholder for a dynamic version,
+    # and has none in its own lock.
+    dynamic = {"name": "foo-bar", "source": {"virtual": "."}}
+    static = dynamic | {"version": "0.0.0"}
+    other = {"name": "other", "source": {"virtual": "."}}
+    unused, unknown = Result("prune", "(unused)"), Result("skip", "(dynamic-metadata)")
+    for name in SPELLINGS:
+        for version, locked, before, verdict in [
+            (None, [static], [dynamic], None),
+            ("0.0.0", [static], [static], None),
+            ("1.2", [static], [dynamic], unknown),
+            ("1.2", [static], [static], unused),
+            ("1.2", [other], [other], unused),
+            (None, [other], [], unused),
+        ]:
+            found = judge_unused(
+                scope(name, version), {"package": locked}, {"package": before}
+            )
+            assert found == verdict, (version, locked, before)
 
 
 def test_a_package_depends_on_what_each_of_its_locked_versions_lists():
