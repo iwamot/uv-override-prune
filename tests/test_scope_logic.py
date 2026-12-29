@@ -1,7 +1,9 @@
 """Scoped overrides, against small locks written out here."""
 
+from copy import deepcopy
 from itertools import product
 
+import tomlkit
 from enumeration import sequences
 from packaging.requirements import Requirement
 from packaging.version import Version
@@ -9,6 +11,9 @@ from packaging.version import Version
 from uv_override_prune.analyze_logic import Result
 from uv_override_prune.scope_logic import (
     Scope,
+    _edges,
+    _same,
+    _scoped_to,
     combine,
     depends,
     is_in_force,
@@ -111,6 +116,32 @@ def test_a_scope_is_in_force_when_its_package_is_locked_in_its_version():
     assert not is_in_force(scope("foo"), {})
 
 
+def test_a_scope_is_for_each_locked_version_that_equals_its_own():
+    # Each row is a locked package and which of the versions below it may be,
+    # if it is foo-bar at all. No version is every version, and a package that
+    # records none may be in any.
+    versions = [None, "1.0", "1", "1.0.0-RC.1", "1!1.0", "1.0+cpu", "1.0.post1"]
+    rows = [
+        ({"name": "foo-bar", "version": "1.0"}, {None, "1.0", "1"}),
+        ({"name": "foo-bar", "version": "1.0.0"}, {None, "1.0", "1"}),
+        ({"name": "foo-bar", "version": "1.0rc1"}, {None, "1.0.0-RC.1"}),
+        ({"name": "foo-bar", "version": "1!1"}, {None, "1!1.0"}),
+        ({"name": "foo-bar", "version": "1.0+cpu"}, {None, "1.0+cpu"}),
+        ({"name": "foo-bar", "version": "1.0.post1"}, {None, "1.0.post1"}),
+        ({"name": "foo-bar", "version": "1.0.1"}, {None}),
+        ({"name": "foo-bar", "source": {"editable": "x"}}, set(versions)),
+        ({"name": "foo", "version": "1.0"}, set()),
+        ({"name": "foo-bar-baz", "source": {"virtual": "."}}, set()),
+    ]
+    for chosen, version, name in product(sequences(rows, 2), versions, SPELLINGS):
+        lock = {"package": [package for package, _ in chosen]}
+        before = deepcopy(lock)
+        found = list(_scoped_to(scope(name, version), lock))
+        assert found == [package for package, may_be in chosen if version in may_be]
+        assert lock == before
+    assert list(_scoped_to(scope("foo-bar"), {})) == []
+
+
 def test_a_scope_may_be_for_a_package_whose_version_is_not_recorded():
     # uv.lock has no version for a local package that declares it dynamic.
     member = {"name": "foo-bar", "source": {"editable": "packages/foo"}}
@@ -160,6 +191,62 @@ def test_a_package_depends_on_what_each_of_its_locked_versions_lists():
         assert not depends(scope(name), both, target)
         assert depends(scope(name, "1"), both, target)
         assert not depends(scope(name, "2"), both, target)
+
+
+def test_the_edges_of_a_package_are_all_it_lists_in_itself_its_extras_and_groups():
+    edges = [
+        {"name": "a"},
+        {"name": "a", "version": "2.0", "marker": "sys_platform == 'win32'"},
+        {"name": "b", "extra": ["x"]},
+    ]
+    # An extra and a group may have the same name, also one that is a key of
+    # the package.
+    listings = [
+        {},
+        *({"x": listed} for listed in sequences(edges, 2)),
+        {"x": edges[:1], "dependencies": edges[1:]},
+        {"name": edges, "x": [], "y": edges[:1]},
+    ]
+    for own, extras, groups in product(
+        [None, *sequences(edges, 2)], [None, *listings], [None, *listings]
+    ):
+        package = {
+            "name": "demo",
+            # What a package declares is not what it is locked to depend on.
+            "metadata": {"requires-dist": [{"name": "declared"}]},
+        }
+        if own is not None:
+            package["dependencies"] = own
+        if extras is not None:
+            package["optional-dependencies"] = extras
+        if groups is not None:
+            package["dev-dependencies"] = groups
+        before = deepcopy(package)
+        listed = [own or [], *(extras or {}).values(), *(groups or {}).values()]
+        found = list(_edges(package))
+        # An edge that is listed twice is there twice, in whichever order.
+        assert sorted(map(str, found)) == sorted(
+            str(e) for each in listed for e in each
+        )
+        assert package == before
+
+
+def test_names_are_the_same_whatever_their_case_and_separators():
+    # Each row is one name as PEP 503 normalises it.
+    names = [
+        ["foo-bar", "Foo.Bar", "FOO_BAR", "foo--bar", "foo-_.bar"],
+        ["foobar", "FooBar"],
+        ["foo", "FOO"],
+        ["foo-bar-baz", "foo.bar_baz"],
+        ["foo-bar2"],
+        ["foo-bar-2", "foo_bar.2"],
+        ["f-oobar"],
+    ]
+    for one, two in product(names, repeat=2):
+        for name, other in product(one, two):
+            assert _same(name, other) == (one is two), (name, other)
+            # A lock that is read by tomlkit has items for its texts.
+            assert _same(tomlkit.item(name), other) == (one is two), (name, other)
 
 
 def test_the_extras_of_an_entry_are_missing_unless_some_package_asks_for_them():

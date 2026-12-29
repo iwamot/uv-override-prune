@@ -9,6 +9,7 @@ from uv_override_prune.bounds_logic import (
     Consumer,
     _beyond,
     _consumer,
+    _excluded_above,
     _from_next,
     _is_project,
     _mentions,
@@ -102,6 +103,41 @@ def test_an_excluded_version_is_beyond_while_a_lower_one_is_resolved():
             # It adds to what the other limits of an entry rule out.
             both = ranges_beyond(limited, resolved)
             assert set(both) == {*beyond, SpecifierSet(">=4.dev0")}
+
+
+def test_an_exclusion_counts_while_a_version_below_it_is_resolved():
+    # Locals and post-releases of what is excluded, and releases that no
+    # published series gets to, which stand for the end of an excluded one.
+    known = [
+        *VERSIONS,
+        *map(Version, ["0", "2.5+1", "2.5+abc", "2.5+cpu", "2.5+cpu.1", "2.5+zzz"]),
+        *map(Version, ["2.5.post1", "2.5.post1.dev0", "2.5.post2", "2.6rc1+cpu"]),
+        *map(Version, ["2.99999", "2.5.99999", "2.5.0.99999", "1!3.99999"]),
+    ]
+    for version in [
+        *("2.5", "2.5.0", "v2.5", "2.5+cpu", "2.5+CPU", "2.5.post1", "2.5-1"),
+        *("2.6rc1", "2.6.0-RC.1", "2.6.dev0", "3.0", "1!3.0", "0"),
+        *("2.*", "2.5.*", "2.5.0.*", "0!2.5.*", "1!3.*"),
+    ]:
+        spec = Specifier(f"!={version}")
+        satisfying = {v for v in known if spec.contains(v, prereleases=True)}
+        excluded = set(known) - satisfying
+        assert excluded, version
+        # An entry is judged for what it rules out once all that is resolved
+        # satisfies it.
+        near = sorted(satisfying)[::20]
+        for resolved in ([], *([v] for v in satisfying), *product(near, repeat=2)):
+            before = list(resolved)
+            found = _excluded_above(spec, resolved)
+            assert list(resolved) == before
+            if any(v < max(excluded) for v in resolved):
+                assert found is not None, (version, resolved)
+                told = SpecifierSet(found)
+                assert {
+                    v for v in known if told.contains(v, prereleases=True)
+                } == excluded, (version, resolved)
+            else:
+                assert found is None, (version, resolved)
 
 
 def test_a_range_is_reachable_unless_all_declared_ranges_stay_out_of_it():
