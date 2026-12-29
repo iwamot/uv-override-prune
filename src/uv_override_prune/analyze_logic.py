@@ -39,6 +39,26 @@ def is_supported(req: Requirement) -> bool:
     return bool(ops) and ops <= {">=", ">", "<=", "<", "==", "~="}
 
 
+def judge_unlocked(entry: str, *, needs_build: bool) -> Result | None:
+    """The verdict of an entry that no lock could judge; None for the others.
+
+    `needs_build` tells that uv can lock the project only by building it.
+    """
+    if is_scoped(entry):
+        return Result(status="skip", value="(scoped)")
+    try:
+        req = Requirement(entry)
+    except InvalidRequirement:
+        return Result(status="error", value="parse error")
+    if not is_supported(req):
+        return Result(status="skip", value="(unsupported-specifier)")
+    if req.marker is not None:
+        return Result(status="skip", value="(has-marker)")
+    if needs_build:
+        return Result(status="skip", value="(dynamic-metadata)")
+    return None
+
+
 def is_same_requirement(raw: str, req: Requirement) -> bool:
     """True if `raw` parses to a Requirement equal to `req`.
 

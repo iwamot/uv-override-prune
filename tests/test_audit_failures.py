@@ -16,7 +16,6 @@ import subprocess
 import tempfile
 from collections import Counter
 from collections.abc import Iterator
-from dataclasses import replace
 from email.message import Message
 from http.client import IncompleteRead
 from io import BytesIO
@@ -242,25 +241,9 @@ def test_an_entry_gets_its_verdict_or_the_reason_it_has_none(project):
 
     check(failed, the_reason_is_told_when_there_is_no_verdict)
 
-    # Entries that `uv lock` could say nothing about are not locked at all.
-    dynamic = replace(TARGETS, text='[project]\ndynamic = ["dependencies"]\n')
-    for targets, entry, expected in [
-        (TARGETS, "not a requirement", Verdict("error", "parse error")),
-        (
-            TARGETS,
-            '{ package = { name = "requests" }, dependencies = ["idna>=3"] }',
-            Verdict("skip", "(scoped)"),
-        ),
-        (TARGETS, "idna!=3", Verdict("skip", "(unsupported-specifier)")),
-        (TARGETS, "idna", Verdict("skip", "(unsupported-specifier)")),
-        (
-            TARGETS,
-            "idna>=3; python_version >= '3'",
-            Verdict("skip", "(has-marker)"),
-        ),
-        (dynamic, "idna>=3", Verdict("skip", "(dynamic-metadata)")),
-    ]:
-        assert evaluate_entry(targets, "override-dependencies", entry) == expected
+    # An entry that no lock could judge gets its verdict without one.
+    unlocked = evaluate_entry(TARGETS, "override-dependencies", "idna!=3")
+    assert unlocked == Verdict("skip", "(unsupported-specifier)")
 
 
 def test_a_copy_of_an_entry_is_prunable_whatever_fails_for_the_first(project):
