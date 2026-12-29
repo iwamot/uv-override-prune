@@ -1,3 +1,4 @@
+import re
 from collections.abc import Mapping
 from itertools import permutations, product
 from pathlib import Path
@@ -9,6 +10,9 @@ from packaging.version import Version
 from uv_override_prune.rewrite_logic import (
     _absolute,
     _get_table,
+    _index_locations,
+    _paths,
+    _texts,
     dynamic_build_fields,
     get_uv_array,
     pin_dynamic_version,
@@ -27,11 +31,12 @@ def test_rewriting_paths_keeps_their_targets_and_everything_else():
     structures = [
         (source_mode, workspace_mode, sources, sources[::-1] + [0], readme)
         for source_mode, workspace_mode in product(
-            ["absent", "empty", "git", "paths"], ["absent", "exclude", "members"]
+            ["absent", "empty", "git", "paths", "path lists"],
+            ["absent", "exclude", "members"],
         )
         for sources in (
             sequences(range(5), 2)
-            if source_mode == "paths" or workspace_mode == "members"
+            if source_mode.startswith("path") or workspace_mode == "members"
             else [[]]
         )
         for readme in (len(sources), 4)
@@ -64,16 +69,18 @@ def check_path_targets_and_other_metadata(
     directory, name, description, source_mode, workspace_mode, sources, members, readme
 ):
     base = Path("/projects") / directory / "project"
-    # Each spelling has a known target independent of the path rewriter.
+    # Any `..` stays for uv to follow.
     spellings = [
-        (name, str(base / name)),
-        (f"./{name}", str(base / name)),
-        (f"nested/../{name}", str(base / name)),
-        (f"../{name}", str(base.parent / name)),
+        (name, f"{base}/{name}"),
+        (f"./{name}", f"{base}/{name}"),
+        (f"nested/../{name}", f"{base}/nested/../{name}"),
+        (f"../{name}", f"{base}/../{name}"),
         (f"/absolute/../{name}", f"/absolute/../{name}"),
     ]
 
-    def document(source_paths, member_paths, readme_path, readme_form, entries):
+    def document(
+        source_paths, member_paths, excluded, readme_path, readme_form, entries
+    ):
         project: dict[str, object] = {"name": "demo", "description": description}
         if readme_form != "absent":
             project["readme"] = {
@@ -84,11 +91,16 @@ def check_path_targets_and_other_metadata(
         uv: dict[str, object] = {"override-dependencies": entries}
         if source_mode != "absent":
             source_table: dict[str, object] = {}
-            if source_mode in ("git", "paths"):
+            if source_mode not in ("absent", "empty"):
                 source_table["remote"] = {
                     "git": "https://example.com/repo.git",
                     "branch": "main",
                 }
+            if source_mode == "path lists":
+                source_table["local"] = [
+                    {"path": path, "marker": f"python_version == '3.{i}'"}
+                    for i, path in enumerate(source_paths)
+                ]
             if source_mode == "paths":
                 source_table.update(
                     {
@@ -100,7 +112,7 @@ def check_path_targets_and_other_metadata(
                 source_table["number"] = {"path": 42}
             uv["sources"] = source_table
         if workspace_mode != "absent":
-            workspace: dict[str, object] = {"exclude": ["excluded/*"]}
+            workspace: dict[str, object] = {"exclude": [f"{excluded}excluded/*"]}
             if workspace_mode == "members":
                 workspace["members"] = member_paths
             uv["workspace"] = workspace
@@ -111,6 +123,7 @@ def check_path_targets_and_other_metadata(
             document(
                 [spellings[i][0] for i in sources],
                 [spellings[i][0] for i in members],
+                "",
                 spellings[readme][0],
                 readme_form,
                 ["foo>=1.0"],
@@ -119,6 +132,7 @@ def check_path_targets_and_other_metadata(
         expected = document(
             [spellings[i][1] for i in sources],
             [spellings[i][1] for i in members],
+            f"{base}/",
             spellings[readme][1],
             readme_form,
             ["foo>=1.0"],
@@ -126,6 +140,84 @@ def check_path_targets_and_other_metadata(
         result = rewrite_paths(original, base)
         assert tomlkit.parse(result) == expected
         assert rewrite_paths(result, base) == result
+
+
+def test_an_index_is_anchored_at_the_directory_unless_it_is_a_url():
+    stay = ["https://example.com/simple", "file:///wheels", "/wheels", "ftp://a/b"]
+    move = ["wheels", "./wheels", "../wheels", "a/b:c", "日本語"]
+
+    def document(locations: list[str]) -> dict[str, object]:
+        one, *others = locations
+        uv = {
+            "index": [{"name": "i", "url": url, "default": True} for url in locations],
+            "index-url": one,
+            "extra-index-url": others,
+            "find-links": locations,
+        }
+        return {"tool": {"uv": uv}}
+
+    for picked in permutations([*stay, *move], 2):
+        moved = [
+            f"/demo/{at.removeprefix('./')}" if at in move else at for at in picked
+        ]
+        result = rewrite_paths(tomlkit.dumps(document([*picked])), Path("/demo"))
+        assert tomlkit.parse(result) == document(moved)
+
+
+# What a document can hold where a path or the location of an index is looked
+# for: `path N` where there is one, and what is none elsewhere.
+PATH_HOLDERS = [
+    {"project": {"name": "demo", "readme": "path 1", "version": "1"}},
+    {"project": {"readme": {"file": "path 2", "content-type": "text/plain"}}},
+    {"project": {"readme": {"text": "none"}}},
+    {"tool": {"uv": {"sources": {"a": {"path": "path 3"}, "b": {"git": "none"}}}}},
+    {"tool": {"uv": {"sources": {"a": [{"path": "path 4"}, {"path": "path 5"}]}}}},
+    {"tool": {"uv": {"sources": {"a": [{"index": "none"}, {"path": 1}]}}}},
+    {"tool": {"uv": {"workspace": {"members": ["path 6", "path 7"]}}}},
+    {"tool": {"uv": {"workspace": {"exclude": ["path 8"], "members": []}}}},
+    {"tool": {"other": {"path": "none", "members": ["none"]}}},
+]
+INDEX_HOLDERS = [
+    {"index": [{"url": "path 1", "name": "none"}, {"url": "path 2"}]},
+    {"index": [{"name": "none"}]},
+    {"index-url": "path 3", "cache-dir": "none"},
+    {"extra-index-url": ["path 4", "path 5"]},
+    {"find-links": ["path 6"], "index": []},
+    {},
+]
+
+
+def test_every_path_of_a_document_is_found_and_nothing_else():
+    for holder in PATH_HOLDERS:
+        doc = tomlkit.parse(tomlkit.dumps(holder))
+        found = [str(held[key]) for held, key in _paths(doc)]
+        assert sorted(found) == sorted(set(re.findall(r"path \d", str(holder))))
+
+
+def test_every_location_of_an_index_is_found_and_nothing_else():
+    for holder in INDEX_HOLDERS:
+        doc = tomlkit.parse(tomlkit.dumps({"tool": {"uv": holder}}))
+        found = [str(held[key]) for held, key in _index_locations(doc)]
+        assert sorted(found) == sorted(set(re.findall(r"path \d", str(holder))))
+
+
+def test_text_is_found_under_its_key_alone_or_in_a_list():
+    for value in ["a", "", ["a", "b"], ["a", 1, "b"], [], 1, True, {"key": "a"}]:
+        held = {"key": value, "other": "a"}
+        places = _texts(held, "key")
+        items = [*value] if isinstance(value, list) else [value]
+        assert [where[key] for where, key in places] == [
+            each for each in items if isinstance(each, str)
+        ]
+        # Setting a place sets it in the table.
+        for where, key in places:
+            where[key] = "set"
+        changed = ["set" if isinstance(each, str) else each for each in items]
+        now = changed if isinstance(value, list) else changed[0]
+        assert held == {"key": now, "other": "a"}
+        assert _texts(held, "missing") == []
+    for no_table in ["key", ["key"], None, 1]:
+        assert _texts(no_table, "key") == []
 
 
 REMOVAL_TEMPLATES = [
@@ -305,10 +397,9 @@ def test_a_path_is_anchored_at_the_directory_unless_it_is_absolute():
     for steps in sequences(["a", "..", "b c", "."], 3):
         path = "/".join(steps)
         assert _absolute(f"/{path}", Path("/x/y/z")) == f"/{path}"
-        parts = ["x", "y", "z"]
-        for step in steps:
-            parts = parts[:-1] if step == ".." else [*parts, *([step] * (step != "."))]
-        assert _absolute(path, Path("/x/y/z")) == "/" + "/".join(parts)
+        # Whatever is there, a link included, is what the path led to.
+        found = _absolute(path, Path("/x/y/z")).split("/")
+        assert found == ["", "x", "y", "z", *(step for step in steps if step != ".")]
 
 
 def test_removing_entries_leaves_the_rest_as_it_is_written():
