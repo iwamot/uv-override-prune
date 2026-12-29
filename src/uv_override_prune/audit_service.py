@@ -22,8 +22,6 @@ from .analyze_logic import (
     classify,
     duplicate_indexes,
     find_resolved_versions,
-    is_scoped,
-    judge_unlocked,
 )
 from .audit_logic import (
     AuditReport,
@@ -40,7 +38,7 @@ from .bounds_logic import (
 )
 from .fetch_service import fetch_metadata
 from .rewrite_logic import prepare_modified_text, remove_entries
-from .scope_logic import combine, depends, judge_unused, missing_extras, read_scope
+from .scope_logic import combine, depends, judge_unused, missing_extras, read_entry
 
 
 def _run_uv_lock(project_dir: Path) -> bool:
@@ -91,14 +89,9 @@ def evaluate_entry(
     verdict matches what `uv lock` does after `--fix` in the real project
     rather than a from-scratch resolution that upgrades everything.
     """
-    scope = read_scope(entry) if is_scoped(entry) else None
-    if scope is None and is_scoped(entry):
-        return Result(status="skip", value="(scoped)")
-    asked = [entry] if scope is None else [str(r) for r in scope.requirements]
-    for each in asked:
-        unlocked = judge_unlocked(each, needs_build=targets.needs_build)
-        if unlocked is not None:
-            return unlocked
+    asked = read_entry(entry, needs_build=targets.needs_build)
+    if isinstance(asked, Result):
+        return asked
 
     modified_text = prepare_modified_text(
         targets.text,
@@ -120,9 +113,9 @@ def evaluate_entry(
     except OSError as e:
         return Result(status="error", value=f"(temporary copy failed: {e.strerror})")
 
-    if scope is None:
-        return _judge_locked(targets, Requirement(entry), lock_doc)
-    unused = judge_unused(scope, lock_doc, targets.lock_doc)
+    if isinstance(asked, Requirement):
+        return _judge_locked(targets, asked, lock_doc)
+    unused = judge_unused(asked, lock_doc, targets.lock_doc)
     if unused is not None:
         return unused
     return combine(
@@ -130,10 +123,10 @@ def evaluate_entry(
             (
                 req.name,
                 _judge_locked(targets, req, lock_doc)
-                if depends(scope, lock_doc, req.name)
-                else Result("keep", f"(added to {scope.package})"),
+                if depends(asked, lock_doc, req.name)
+                else Result("keep", f"(added to {asked.package})"),
             )
-            for req in scope.requirements
+            for req in asked.requirements
         ]
     )
 
@@ -144,14 +137,7 @@ def _judge_locked(
     """Judge `req` by `lock_doc`, the resolution without it."""
     resolved = find_resolved_versions(lock_doc, req.name)
     installed = find_resolved_versions(targets.lock_doc, req.name)
-    # The project itself is locked with a placeholder in place of a dynamic
-    # version, so only its own lock tells that the version is not known.
-    if resolved is None or installed is None:
-        return Result("skip", "(dynamic-metadata)")
-    result = classify(req, resolved, installed)
-    extras = missing_extras(req, lock_doc) if resolved else []
-    if result.status == "prune" and extras:
-        return Result("keep", f"{result.value} (adds the extra {', '.join(extras)})")
+    result = classify(req, resolved, installed, missing_extras(req, lock_doc))
     if result.status == "prune" and resolved:
         return _check_upper_bound(req, resolved, lock_doc) or result
     return result

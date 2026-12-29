@@ -94,8 +94,9 @@ def duplicate_indexes(entries: Sequence[str]) -> frozenset[int]:
 
 def classify(
     req: Requirement,
-    resolved: Sequence[Version],
-    installed: Sequence[Version] = (),
+    resolved: Sequence[Version] | None,
+    installed: Sequence[Version] | None = (),
+    missing_extras: Sequence[str] = (),
 ) -> Result:
     """Decide redundant/needed status given a Requirement and resolved Versions.
 
@@ -108,21 +109,34 @@ def classify(
 
     `installed` is what the project locks now. When removing the entry
     would lower it, the value shows both sides.
+
+    Either is None when a version in it is not known. The project itself is
+    resolved with a placeholder in place of a dynamic version, so only
+    `installed` tells that about it.
+
+    `missing_extras` are those of the entry that nothing else asks for, so
+    removing it would remove what they install.
     """
+    if resolved is None or installed is None:
+        return Result(status="skip", value="(dynamic-metadata)")
     if not resolved:
         return Result(status="prune", value="(unused)")
     unsatisfied = [
         v for v in resolved if not req.specifier.contains(str(v), prereleases=True)
     ]
     if unsatisfied:
-        return Result(status="keep", value=_join_versions(unsatisfied))
-    value = _join_versions(resolved)
+        return Result(status="keep", value=join_versions(unsatisfied))
+    value = join_versions(resolved)
     if installed and (min(resolved) < min(installed) or max(resolved) < max(installed)):
-        value = f"{_join_versions(installed)} -> {value} (downgrade)"
+        value = f"{join_versions(installed)} -> {value} (downgrade)"
+    if missing_extras:
+        value = f"{value} (adds the extra {', '.join(missing_extras)})"
+        return Result(status="keep", value=value)
     return Result(status="prune", value=value)
 
 
-def _join_versions(versions: Sequence[Version]) -> str:
+def join_versions(versions: Sequence[Version]) -> str:
+    """The versions as one text, each once and from the lowest."""
     return ", ".join(str(v) for v in sorted(set(versions)))
 
 

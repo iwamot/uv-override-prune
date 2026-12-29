@@ -9,7 +9,7 @@ import tomlkit
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 
-from .analyze_logic import Result
+from .analyze_logic import Result, join_versions
 from .rewrite_logic import dynamic_build_fields, entry_text, get_uv_array
 
 FIELDS = ("override-dependencies", "constraint-dependencies")
@@ -139,7 +139,7 @@ def judge_upper_bound(
         return Result("error", f"(metadata fetch failed: {', '.join(failed)})")
     if unavailable:
         return Result("skip", f"(no metadata: {', '.join(unavailable)})")
-    versions = ", ".join(str(v) for v in sorted(set(resolved)))
+    versions = join_versions(resolved)
     # Only a version that `!=` excludes gives a range of that one version.
     if all(s.operator == "==" for b in beyond for s in b):
         return Result("keep", f"{versions} (may reach an excluded version later)")

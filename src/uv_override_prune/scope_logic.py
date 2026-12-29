@@ -10,7 +10,7 @@ from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 from tomlkit.exceptions import ParseError
 
-from .analyze_logic import Result, find_resolved_versions
+from .analyze_logic import Result, find_resolved_versions, is_scoped, judge_unlocked
 
 Table = Mapping[str, object]
 
@@ -49,6 +49,24 @@ def read_scope(entry: str) -> Scope | None:
         InvalidVersion,
     ):
         return None
+
+
+def read_entry(entry: str, *, needs_build: bool) -> Requirement | Scope | Result:
+    """What an entry asks for, or its verdict when no lock could judge it.
+
+    A scoped override gets the first verdict that one of its requirements has.
+    """
+    if not is_scoped(entry):
+        verdict = judge_unlocked(entry, needs_build=needs_build)
+        return Requirement(entry) if verdict is None else verdict
+    scope = read_scope(entry)
+    if scope is None:
+        return Result("skip", "(scoped)")
+    for req in scope.requirements:
+        verdict = judge_unlocked(str(req), needs_build=needs_build)
+        if verdict is not None:
+            return verdict
+    return scope
 
 
 def is_in_force(scope: Scope, lock_doc: Table) -> bool:

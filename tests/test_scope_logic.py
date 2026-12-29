@@ -14,6 +14,7 @@ from uv_override_prune.scope_logic import (
     is_in_force,
     judge_unused,
     missing_extras,
+    read_entry,
     read_scope,
 )
 
@@ -60,6 +61,38 @@ def test_a_table_that_is_no_scoped_override_is_not_read():
         "{'package': {'name': 'x'}, 'dependencies': []}",
     ]:
         assert read_scope(entry) is None, entry
+
+
+# Each row is a requirement and why no lock could judge it, if none could.
+REQUIREMENTS = [
+    ("anyio>=4.0", None),
+    ("h11[x]!=1.*", None),
+    ("idna===3", "(unsupported-specifier)"),
+    ("sniffio", "(unsupported-specifier)"),
+    ("anyio>=4.0; python_version >= '3.9'", "(has-marker)"),
+]
+
+
+def test_an_entry_is_read_unless_no_lock_could_judge_one_of_its_requirements():
+    for needs_build in (False, True):
+        for entry, reason in REQUIREMENTS:
+            reason = reason or ("(dynamic-metadata)" if needs_build else None)
+            read = read_entry(entry, needs_build=needs_build)
+            assert read == (Result("skip", reason) if reason else Requirement(entry))
+        for rows in sequences(REQUIREMENTS, 2):
+            listed = ", ".join(f'"{entry}"' for entry, _ in rows)
+            table = f'{{ package = {{ name = "httpx" }}, dependencies = [{listed}] }}'
+            reasons = [
+                reason or ("(dynamic-metadata)" if needs_build else None)
+                for _, reason in rows
+            ]
+            told = [Result("skip", reason) for reason in reasons if reason]
+            scope = Scope("httpx", None, tuple(Requirement(e) for e, _ in rows))
+            read = read_entry(table, needs_build=needs_build)
+            assert read == (told[0] if told else scope), table
+        invalid = read_entry("not a requirement", needs_build=needs_build)
+        assert invalid == Result("error", "parse error")
+        assert read_entry("{}", needs_build=needs_build) == Result("skip", "(scoped)")
 
 
 def test_a_scope_is_in_force_when_its_package_is_locked_in_its_version():
