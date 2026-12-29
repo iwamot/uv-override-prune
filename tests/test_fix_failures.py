@@ -18,7 +18,7 @@ from footfault import Failure, Patch, Result, check, run
 
 from uv_override_prune.audit_service import apply_fix
 
-ORIGINAL = """[project]
+ORIGINAL = """\ufeff[project]
 name = "exp"
 version = "0.1.0"
 

@@ -69,7 +69,8 @@ def load_targets(pyproject_path: Path | str) -> AuditTargets:
     need to know up front how many entries an audit will process.
     """
     path = Path(pyproject_path).resolve()
-    text = path.read_text()
+    # uv takes a BOM at the start, which is no TOML.
+    text = path.read_text(encoding="utf-8-sig")
     lock_path = path.parent / "uv.lock"
     lock_text = lock_path.read_text() if lock_path.is_file() else None
     return find_targets(text, path.parent, lock_text)
