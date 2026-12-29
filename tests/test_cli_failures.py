@@ -134,8 +134,6 @@ def test_the_command_tells_what_it_found_or_what_failed(
     monkeypatch.setattr(sys, "argv", ["uv-override-prune", *args])
     monkeypatch.setattr(sys, "stdout", out)
     monkeypatch.setattr(sys, "stderr", err)
-    # The fix reads the file again, moments after its text was made out.
-    unreadable = [] if fixing else [NOT_UTF8, *NOT_TOML]
 
     def start_afresh() -> None:
         path.write_text(project(*entries))
@@ -150,9 +148,10 @@ def test_the_command_tells_what_it_found_or_what_failed(
         [
             Patch(Path.exists, failures=[NO_FILE]),
             Patch(shutil.which, failures=[NO_UV]),
-            Patch(Path.read_text, failures=[UNREADABLE, *unreadable]),
+            Patch(Path.read_text, failures=[UNREADABLE, NOT_UTF8, *NOT_TOML]),
+            Patch(Path.read_bytes, failures=[UNREADABLE]),
             Patch(tempfile.mkstemp, failures=[NO_SPACE]),
-            Patch(Path.write_text, failures=[NO_SPACE]),
+            Patch(Path.write_bytes, failures=[NO_SPACE]),
             Patch(shutil.copymode, failures=[NO_SPACE]),
             Patch(Path.replace, failures=[NO_SPACE]),
         ],
@@ -191,9 +190,5 @@ def test_the_command_tells_what_it_found_or_what_failed(
         the_command_ends_with_2,
         the_failure_is_told_on_stderr,
         the_project_is_as_it_was,
-        *(
-            []
-            if fixing
-            else [a_text_that_is_not_toml_is_told_with_its_line_and_audited_no_further]
-        ),
+        a_text_that_is_not_toml_is_told_with_its_line_and_audited_no_further,
     )

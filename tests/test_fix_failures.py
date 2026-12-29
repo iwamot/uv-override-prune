@@ -30,13 +30,13 @@ override-dependencies = [
     { package = { name = "httpx" }, dependencies = ["idna>=3"] },
 ]
 constraint-dependencies = ["idna>=3", "certifi>=2", "anyio>=4", "certifi>=2"]
-"""
+""".replace("\n", "\r\n")
 PRUNABLE = {
     "override-dependencies": ["idna>=3"],
     "constraint-dependencies": ["certifi>=2", "anyio>=4"],
 }
 # One copy goes for each time an entry is given.
-PRUNED = ORIGINAL.replace('    "idna>=3",\n', "").replace(
+PRUNED = ORIGINAL.replace('    "idna>=3",\r\n', "").replace(
     ', "certifi>=2", "anyio>=4"', ""
 )
 MODE = 0o640
@@ -47,17 +47,17 @@ NO_SPACE = OSError(errno.ENOSPC, "No space left on device")
 STOPPED = SystemExit(143)
 
 
-def half_written(path: Path, data: str, *_: object, **__: object) -> None:
-    with path.open("w") as file:
+def half_written(path: Path, data: bytes) -> None:
+    with path.open("wb") as file:
         file.write(data[: len(data) // 2])
     raise NO_SPACE
 
 
 PATCHES = [
-    Patch(Path.read_text, failures=[Failure(UNREADABLE)]),
+    Patch(Path.read_bytes, failures=[Failure(UNREADABLE)]),
     Patch(tempfile.mkstemp, failures=[Failure(NO_SPACE)]),
     Patch(
-        Path.write_text,
+        Path.write_bytes,
         failures=[
             Failure(NO_SPACE),
             Failure(STOPPED),
@@ -77,7 +77,7 @@ def test_a_failed_fix_leaves_pyproject_whole():
         def write_original() -> None:
             for leftover in Path(directory).iterdir():
                 leftover.unlink()
-            path.write_text(ORIGINAL)
+            path.write_bytes(ORIGINAL.encode())
             path.chmod(MODE)
 
         runs = run(
@@ -87,14 +87,14 @@ def test_a_failed_fix_leaves_pyproject_whole():
             reset=[write_original],
         )
         next(runs)
-        assert path.read_text() == PRUNED
+        assert path.read_bytes() == PRUNED.encode()
         assert stat.S_IMODE(path.stat().st_mode) == MODE
 
         def the_fix_raises_what_failed(result: Result[None]):
             assert result.raised in (UNREADABLE, NO_SPACE, STOPPED)
 
         def pyproject_is_as_it_was(result: Result[None]):
-            assert path.read_text() == ORIGINAL
+            assert path.read_bytes() == ORIGINAL.encode()
 
         def pyproject_keeps_its_permissions(result: Result[None]):
             assert stat.S_IMODE(path.stat().st_mode) == MODE

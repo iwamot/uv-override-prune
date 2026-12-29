@@ -236,18 +236,20 @@ def apply_fix(
 ) -> None:
     """Remove the given entries from pyproject.toml in place.
 
-    Comments and formatting on untouched lines are preserved by tomlkit.
+    Comments and formatting on untouched lines are preserved by tomlkit,
+    and so are the line endings, which reading or writing as text would
+    change.
     The new text is written beside the file and then put in its place, so
     a write that stops partway, as on a full disk, leaves the file as it
     was.
     """
     path = Path(pyproject_path).resolve()
-    text = remove_entries(path.read_text(), by_section)
+    text = remove_entries(path.read_bytes().decode(), by_section)
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     os.close(fd)
     written = Path(name)
     try:
-        written.write_text(text)
+        written.write_bytes(text.encode())
         shutil.copymode(path, written)
         written.replace(path)
     except BaseException:
