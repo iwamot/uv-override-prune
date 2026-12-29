@@ -170,14 +170,15 @@ def _check_upper_bound(
             continue
         url = consumer.metadata_url
         try:
-            text = None if url is None else fetch_metadata(url)
+            data = None if url is None else fetch_metadata(url)
         except (OSError, HTTPException):
             failed.append(consumer.name)
             continue
-        if text is None:
+        target = canonicalize_name(req.name)
+        ranges = None if data is None else ranges_in_metadata(data, target)
+        if ranges is None:
             unavailable.append(consumer.name)
             continue
-        ranges = ranges_in_metadata(text, canonicalize_name(req.name))
         beyond = still_reachable(ranges, beyond)
 
     return judge_upper_bound(resolved, beyond, failed, unavailable)

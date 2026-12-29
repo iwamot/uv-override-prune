@@ -5,12 +5,13 @@ its job, even while no published version crosses it. These functions find
 the declared ranges that would enforce it in the entry's place.
 """
 
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import cast
 
 from packaging.metadata import parse_email
-from packaging.requirements import Requirement
+from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import Specifier, SpecifierSet
 from packaging.utils import canonicalize_name
 from packaging.version import Version
@@ -24,7 +25,7 @@ class Consumer:
 
     name: str
     # The ranges it declares for the target, at least one of which is in
-    # force in any environment. None when uv.lock does not record them.
+    # force in any environment. None when they are not known from uv.lock.
     ranges: tuple[SpecifierSet, ...] | None
     # Where the core metadata that declares them is served, if known.
     metadata_url: str | None
@@ -91,16 +92,37 @@ def still_reachable(
     ]
 
 
-def ranges_in_metadata(text: str, target: str) -> tuple[SpecifierSet, ...]:
-    """The ranges that a core metadata document declares for `target`."""
-    raw, _ = parse_email(text)
+def ranges_in_metadata(data: bytes, target: str) -> tuple[SpecifierSet, ...] | None:
+    """The ranges that a core metadata document declares for `target`.
+
+    None when they cannot be read. The document is taken as bytes because
+    old ones may have text that is not UTF-8, often in the author's name.
+    """
+    raw, unparsed = parse_email(data)
+    if "requires-dist" in unparsed:
+        return None
     return _ranges_in_requirements(raw.get("requires_dist", []), target)
+
+
+# The package that a requirement is about, also when the rest is malformed.
+_LEADING_NAME = re.compile(r"\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)")
 
 
 def _ranges_in_requirements(
     requirements: Iterable[str], target: str
-) -> tuple[SpecifierSet, ...]:
-    parsed = [Requirement(r) for r in requirements]
+) -> tuple[SpecifierSet, ...] | None:
+    """The ranges for `target`, or None when a line about it cannot be read.
+
+    Packages from before PEP 440 declare ranges such as `(>dev)`.
+    """
+    parsed: list[Requirement] = []
+    for line in requirements:
+        try:
+            parsed.append(Requirement(line))
+        except InvalidRequirement:
+            name = _LEADING_NAME.match(line)
+            if name is None or canonicalize_name(name[1]) == target:
+                return None
     return _ranges_in_force(
         (r.specifier, r.marker is not None)
         for r in parsed
