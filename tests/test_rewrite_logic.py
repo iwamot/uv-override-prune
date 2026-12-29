@@ -5,12 +5,15 @@ from pathlib import Path
 
 import tomlkit
 from enumeration import sequences
+from packaging.requirements import Requirement
 from packaging.version import Version
 
 from uv_override_prune.rewrite_logic import (
     _absolute,
     _get_table,
     _index_locations,
+    _is_requirement,
+    _is_text,
     _paths,
     _patterns,
     _texts,
@@ -331,6 +334,62 @@ def check_removes_only_equivalent_requirements(
     result = prepare_modified_text(tomlkit.dumps(before), section, target, Path("/"))
     assert tomlkit.parse(result) == expected
     assert prepare_modified_text(result, section, target, Path("/")) == result
+
+
+def test_text_is_the_same_only_when_every_character_is():
+    texts = [
+        *("", " ", "\n", "anyio>=4.0", "anyio >= 4.0", "Anyio>=4.0", "anyio>=4"),
+        '{ package = { name = "httpx" }, dependencies = ["anyio>=4.0"] }',
+        "{ package = { name = 'httpx' }, dependencies = ['anyio>=4.0'] }",
+        '{package={name="httpx"},dependencies=["anyio>=4.0"]}',
+        '{ dependencies = ["anyio>=4.0"], package = { name = "httpx" } }',
+        '{ package = { name = "httpx" }, dependencies = [\n"anyio>=4.0"] }',
+        # One letter, and the same as a letter with a combining accent.
+        *("caf\u00e9", "cafe\u0301", "日本語"),
+    ]
+    for (i, entry), (j, text) in product(enumerate(texts), repeat=2):
+        assert _is_text(entry)(text) == (i == j), (entry, text)
+
+
+# Each row is one requirement in several spellings that PEP 440 and PEP 508
+# give the same meaning.
+SAME_REQUIREMENTS = [
+    ["foo-bar>=8.0", "Foo.Bar >= 8", "FOO__bar(>=8.0.0)", " foo-bar>=v8 "],
+    ["foo-bar"],
+    ["foobar>=8.0", "FooBar>=8"],
+    ["foo-bar>8.0"],
+    ["foo-bar>=8.0.1"],
+    ["foo-bar>=1!8.0"],
+    ["foo-bar<9,>=8", "foo-bar >=8.0, <9.0"],
+    ["foo-bar==8.0rc1", "foo-bar==8.0.0-RC.1", "foo-bar==8c1"],
+    ["foo-bar==8.0.post1", "foo-bar==8-1", "foo-bar==8.0-rev1"],
+    ["foo-bar==8.0"],
+    ["foo-bar==8.0+cpu.1", "foo-bar==8+CPU-1"],
+    # How many parts the version has matters to these two operators.
+    ["foo-bar~=8.0"],
+    ["foo-bar~=8.0.0"],
+    ["foo-bar==8.*"],
+    ["foo-bar==8.0.*"],
+    ["foo-bar!=8.*"],
+    ["foo-bar[a]>=8"],
+    ["foo-bar[a,z-s]>=8", "foo-bar[Z_S, a]>=8.0", "foo-bar [z.s,A,a] >=8"],
+    [
+        "foo-bar>=8; python_version >= '3.9'",
+        'Foo_Bar>=8.0;python_version>="3.9"',
+    ],
+    ["foo-bar>=8; python_version >= '3.10'"],
+    ["foo-bar @ https://x/a.whl", "Foo.Bar@https://x/a.whl"],
+]
+NO_REQUIREMENTS = ["", " ", ">=8.0", "foo-bar>=", "foo-bar (>dev)", "日本語>=8.0", "{}"]
+
+
+def test_a_requirement_is_the_same_in_any_spelling_and_no_other_is():
+    for asked, given in product(SAME_REQUIREMENTS, repeat=2):
+        for entry, text in product(asked, given):
+            same = _is_requirement(Requirement(entry))
+            assert same(text) == (asked is given), (entry, text)
+    for asked, text in product(SAME_REQUIREMENTS, NO_REQUIREMENTS):
+        assert not _is_requirement(Requirement(asked[0]))(text), (asked, text)
 
 
 DYNAMIC_FIELDS = [
