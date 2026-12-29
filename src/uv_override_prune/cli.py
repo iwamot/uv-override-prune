@@ -16,13 +16,7 @@ from tomlkit.exceptions import ParseError
 from . import __version__
 from .audit_logic import AuditReport, EntryResult
 from .audit_service import apply_fix, evaluate_section, load_targets
-
-_LABELS = {
-    "prune": "[PRUNE]",
-    "keep": "[KEEP] ",
-    "skip": "[SKIP] ",
-    "error": "[ERROR]",
-}
+from .cli_logic import closing_lines, counted, entry_line
 
 
 def main() -> int:
@@ -60,12 +54,8 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    if args.pyproject is None:
-        pyproject_path = Path("pyproject.toml")
-        display_path = "./pyproject.toml"
-    else:
-        pyproject_path = args.pyproject
-        display_path = str(args.pyproject)
+    display_path = "./pyproject.toml" if args.pyproject is None else str(args.pyproject)
+    pyproject_path = Path(display_path)
 
     if not pyproject_path.exists():
         print(f"File not found: {display_path}", file=sys.stderr)
@@ -79,54 +69,35 @@ def main() -> int:
     except (OSError, UnicodeDecodeError) as e:
         print(f"error: cannot read pyproject.toml or uv.lock: {e}", file=sys.stderr)
         return 2
-    has_entries = any(items for _, items in targets.sections)
-    if has_entries and shutil.which("uv") is None:
+    if targets.has_entries and shutil.which("uv") is None:
         print("error: uv not found on PATH", file=sys.stderr)
         return 2
-    if has_entries and targets.lock_text is None:
+    if targets.has_entries and targets.lock_text is None:
         print(
             "note: uv.lock not found; evaluating against a fresh resolution",
             file=sys.stderr,
         )
 
-    all_entries: list[EntryResult] = []
+    entries: list[EntryResult] = []
     for section, items in targets.sections:
-        n = len(items)
-        word = "entry" if n == 1 else "entries"
-        print(f"=== {section} ({n} {word}) ===")
-        if not items:
-            print()
-            continue
-        entry_w = max(len(e) for e in items)
+        print(f"=== {section} ({counted(items)}) ===")
         results = evaluate_section(targets, section, items)
-        for raw, result in zip(items, results, strict=True):
-            er = EntryResult(section=section, entry=raw, result=result)
-            all_entries.append(er)
-            print(f"{_LABELS[er.status]} {raw:<{entry_w}}  {result.value}")
+        for entry, result in zip(items, results, strict=True):
+            entries.append(EntryResult(section=section, entry=entry, result=result))
+            print(entry_line(entry, result, items))
         print()
 
-    report = AuditReport(entries=tuple(all_entries))
-    prunable = report.prunable()
-    fixed = args.fix and bool(prunable)
-    if not prunable:
-        print("No prunable entries found.")
-    elif fixed:
+    report = AuditReport(entries=tuple(entries))
+    fixing = args.fix and bool(report.prunable())
+    if fixing:
         try:
             apply_fix(pyproject_path, report.by_section())
         except OSError as e:
             print(f"error: cannot prune {display_path}: {e}", file=sys.stderr)
             return 2
-        n = len(prunable)
-        word = "entry" if n == 1 else "entries"
-        print(f"Pruned {n} {word} from {display_path}.")
-    else:
-        print("Run with --fix to prune entries marked [PRUNE].")
-    errors = report.errors()
-    if errors:
-        n = len(errors)
-        word = "entry" if n == 1 else "entries"
-        print(f"{n} {word} could not be evaluated.")
-    return report.exit_code(fixed=fixed)
+    for line in closing_lines(report, fixed=fixing, path=display_path):
+        print(line)
+    return report.exit_code(fixed=fixing)
 
 
 if __name__ == "__main__":

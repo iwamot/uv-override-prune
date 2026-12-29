@@ -83,6 +83,11 @@ class AuditTargets:
     lock_text: str | None
     sections: tuple[tuple[str, tuple[str, ...]], ...]
 
+    @property
+    def has_entries(self) -> bool:
+        """Whether there is anything to evaluate."""
+        return any(items for _, items in self.sections)
+
     @cached_property
     def needs_build(self) -> bool:
         """Whether uv can lock the project only by building it.
