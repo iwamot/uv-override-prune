@@ -4,6 +4,7 @@ Each takes the text and returns it changed. Comments and formatting on
 untouched lines are preserved.
 """
 
+import re
 from collections.abc import MutableMapping
 from pathlib import Path
 from typing import cast
@@ -26,34 +27,73 @@ def get_uv_array(doc: TOMLDocument, section_key: str) -> Array:
 def rewrite_paths(text: str, original_dir: Path) -> str:
     """Rewrite relative paths to absolutes anchored at `original_dir`.
 
-    Covers: [tool.uv.sources] path deps, [tool.uv.workspace] members,
+    Covers what `uv lock` reads: [tool.uv.sources] path deps,
+    [tool.uv.workspace] members and exclude, local indexes and find-links,
     [project] readme. Build-backend-specific references (setuptools
     packages.find, hatch build config, etc.) are not rewritten and may
     still cause `uv lock` to fail for projects with [build-system].
     """
     doc = tomlkit.parse(text)
-    uv_cfg = _get_table(doc, "tool", "uv")
-    if uv_cfg is not None:
-        sources = _get_table(uv_cfg, "sources")
-        if sources is not None:
-            for val in sources.values():
-                if isinstance(val, MutableMapping) and isinstance(val.get("path"), str):
-                    val["path"] = _absolute(val["path"], original_dir)
-
-        workspace = _get_table(uv_cfg, "workspace")
-        if workspace is not None and "members" in workspace:
-            members = cast(Array, workspace["members"])
-            for i, m in enumerate(list(members)):
-                members[i] = _absolute(str(m), original_dir)
-
-    project = _get_table(doc, "project")
-    if project is not None:
-        readme = project.get("readme")
-        if isinstance(readme, str):
-            project["readme"] = _absolute(readme, original_dir)
-        elif isinstance(readme, MutableMapping) and isinstance(readme.get("file"), str):
-            readme["file"] = _absolute(readme["file"], original_dir)
+    for held, key in _paths(doc):
+        held[key] = _absolute(str(held[key]), original_dir)
+    for held, key in _index_locations(doc):
+        location = str(held[key])
+        if not _URL.match(location):
+            held[key] = _absolute(location, original_dir)
     return tomlkit.dumps(doc)
+
+
+# Longer than one letter, which is a drive of Windows.
+_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]+:")
+
+# What holds a value, and where in it the value is.
+type _Place = tuple[MutableMapping[object, object], object]
+
+
+def _paths(doc: TOMLDocument) -> list[_Place]:
+    """Where the document has a path."""
+    project = _get_table(doc, "project") or {}
+    sources = _get_table(doc, "tool", "uv", "sources") or {}
+    workspace = _get_table(doc, "tool", "uv", "workspace") or {}
+    return [
+        *_texts(project, "readme"),
+        *_texts(project.get("readme"), "file"),
+        # A source is a table, or a list of them with a marker each.
+        *(
+            place
+            for source in sources.values()
+            for each in (source if isinstance(source, list) else [source])
+            for place in _texts(each, "path")
+        ),
+        *_texts(workspace, "members"),
+        *_texts(workspace, "exclude"),
+    ]
+
+
+def _index_locations(doc: TOMLDocument) -> list[_Place]:
+    """Where the document has the location of an index, a URL or a path."""
+    uv = _get_table(doc, "tool", "uv") or {}
+    indexes = uv.get("index", [])
+    return [
+        *(place for index in indexes for place in _texts(index, "url")),
+        *_texts(uv, "index-url"),
+        *_texts(uv, "extra-index-url"),
+        *_texts(uv, "find-links"),
+    ]
+
+
+def _texts(held: object, key: str) -> list[_Place]:
+    """Where `held` has text under `key`: there, or in each item of a list.
+    Nowhere when it is no table or has neither; uv is left to refuse that."""
+    if not isinstance(held, MutableMapping):
+        return []
+    value = held.get(key)
+    if isinstance(value, str):
+        return [(held, key)]
+    if isinstance(value, list):
+        items = cast(MutableMapping[object, object], value)
+        return [(items, i) for i, each in enumerate(value) if isinstance(each, str)]
+    return []
 
 
 PLACEHOLDER_VERSION = "0.0.0"
@@ -119,7 +159,8 @@ def _absolute(path: str, original_dir: Path) -> str:
     """The path anchored at `original_dir`, or as it is when it is absolute."""
     if Path(path).is_absolute():
         return path
-    return str((original_dir / path).resolve())
+    # Any `..` is left for uv to follow, as it does in the original.
+    return str(original_dir / path)
 
 
 def remove_entries(text: str, by_section: dict[str, list[str]]) -> str:
