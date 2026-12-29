@@ -33,6 +33,7 @@ from uv_override_prune.analyze_logic import Result as Verdict
 from uv_override_prune.audit_logic import AuditReport, AuditTargets
 from uv_override_prune.audit_service import (
     _check_upper_bound,
+    _judge_locked,
     _run_uv_lock,
     audit,
     evaluate_entry,
@@ -242,7 +243,7 @@ def test_an_entry_gets_its_verdict_or_the_reason_it_has_none(project):
     check(failed, the_reason_is_told_when_there_is_no_verdict)
 
     # An entry that no lock could judge gets its verdict without one.
-    unlocked = evaluate_entry(TARGETS, "override-dependencies", "idna!=3")
+    unlocked = evaluate_entry(TARGETS, "override-dependencies", "idna===3")
     assert unlocked == Verdict("skip", "(unsupported-specifier)")
 
 
@@ -269,6 +270,35 @@ def test_a_copy_of_an_entry_is_prunable_whatever_fails_for_the_first(project):
         assert errors == errors_due(result)
 
     check(failed, the_copy_is_prunable, the_others_are_evaluated_each_on_its_own)
+
+
+def test_a_requirement_is_judged_by_the_lock_and_what_could_be_read():
+    happy, *failed = run(
+        _judge_locked,
+        args=[TARGETS, Requirement("urllib3~=2.1"), tomlkit.parse(LOCKED)],
+        patches=[DOWNLOAD],
+        reset=[fetch_service.fetch_metadata.cache_clear],
+    )
+
+    assert happy.return_value == Verdict("prune", "2.9.0 -> 2.8.1 (downgrade)")
+
+    def it_is_not_pruned_on_metadata_that_was_not_read(result: Result[Verdict]):
+        assert result.return_value == (
+            Verdict("skip", "(no metadata: requests)")
+            if refused(result)
+            else Verdict("error", "(metadata fetch failed: requests)")
+        )
+
+    check(failed, it_is_not_pruned_on_metadata_that_was_not_read)
+
+    # What needs no metadata.
+    lock_doc = tomlkit.parse(LOCKED)
+    extra = _judge_locked(TARGETS, Requirement("idna[all]>=3"), lock_doc)
+    assert (extra.status, extra.value.split(" ", 1)[1]) == (
+        "keep",
+        "(adds the extra all)",
+    )
+    assert _judge_locked(TARGETS, Requirement("idna!=1"), lock_doc).status == "prune"
 
 
 # Entries for packages that requests needs, each with why it is not to be

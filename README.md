@@ -36,7 +36,7 @@ Example output:
 === override-dependencies (3 entries) ===
 [KEEP]  aiohttp>=3.13.5    3.13.3
 [PRUNE] httpx~=0.28        0.28.1
-[SKIP]  foo!=1.0           (unsupported-specifier)
+[SKIP]  foo===1.0          (unsupported-specifier)
 
 Run with --fix to prune entries marked [PRUNE].
 ```
@@ -93,9 +93,10 @@ Starting from the existing `uv.lock` matters because `uv lock` keeps already-loc
 ## Scope
 
 - Targets entries in `[tool.uv] override-dependencies` and `constraint-dependencies`.
-- Specifiers made of `>=`, `>`, `<=`, `<`, `==` and `~=` are checked. Entries using `!=` or `===` (alone or mixed) are skipped.
+- Specifiers made of `>=`, `>`, `<=`, `<`, `==`, `~=` and `!=` are checked. Entries using `===` (alone or mixed) are skipped. A version that `!=` excludes is treated like what is past an upper bound while it is above the resolved version, and holds nothing once a later version is resolved.
+- An override with extras (e.g. `httpx[http2]>=0.27`) is `[KEEP]` while no locked package asks for those extras, since removing it would remove what they install.
 - Entries with an environment marker (e.g. `foo>=1.0; python_version >= "3.10"`) are skipped, since the natural `uv lock` resolution doesn't reflect the marker's intent.
-- Scoped overrides (tables such as `{ package = { name = "httpx" }, dependencies = ["anyio>=4.0"] }`) are skipped as `(scoped)`. `--fix` leaves them in place.
+- Scoped overrides (tables such as `{ package = { name = "httpx" }, dependencies = ["anyio>=4.0"] }`) are evaluated requirement by requirement, and pruned only when none of them is needed. One whose package is not locked, or not in the version it names, is `(unused)`. A dependency that the package does not declare itself is `[KEEP]` as `(added to httpx)`.
 - When uv forked the resolution on environment markers and locked several versions of the package (one per fork), the entry is `[PRUNE]` only if every version satisfies it. `[KEEP]` lists the versions below the bound; `[PRUNE]` lists them all.
 - An entry that repeats an earlier entry in the same section (same package and specifier, ignoring spelling) is reported as `[PRUNE]` with `(duplicate)`. The first copy is evaluated with every copy removed, so its verdict reflects the natural resolution and `--fix` leaves exactly one copy.
 

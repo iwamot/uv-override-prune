@@ -30,13 +30,28 @@ class Consumer:
     metadata_url: str | None
 
 
-def ranges_beyond(specifiers: SpecifierSet) -> list[SpecifierSet]:
-    """The ranges above each upper bound in `specifiers`.
+def ranges_beyond(
+    specifiers: SpecifierSet, resolved: Sequence[Version]
+) -> list[SpecifierSet]:
+    """What `specifiers` rules out above the versions that are resolved.
 
     `<3` and `~=2.1` both give `>=3.dev0`, and `==2.5.0` gives `>2.5.0`.
-    Empty when nothing limits the versions from above.
+    `!=2.6` gives `==2.6` while a lower version is resolved, and nothing
+    otherwise, as a resolution only moves up from there.
     """
-    return [SpecifierSet(b) for s in specifiers if (b := _beyond(s)) is not None]
+    beyond = [_beyond(s) for s in specifiers if s.operator != "!="]
+    excluded = [_excluded_above(s, resolved) for s in specifiers if s.operator == "!="]
+    return [SpecifierSet(b) for b in (*beyond, *excluded) if b is not None]
+
+
+def _excluded_above(spec: Specifier, resolved: Sequence[Version]) -> str | None:
+    if spec.version.endswith(".*"):
+        version = Version(spec.version.removesuffix(".*"))
+        past = SpecifierSet(_from_next(version.epoch, version.release))
+        above = any(not past.contains(v, prereleases=True) for v in resolved)
+    else:
+        above = any(Version(spec.version) > v for v in resolved)
+    return f"=={spec.version}" if above else None
 
 
 def _beyond(spec: Specifier) -> str | None:

@@ -22,6 +22,7 @@ from .analyze_logic import (
     classify,
     duplicate_indexes,
     find_resolved_versions,
+    is_scoped,
     judge_unlocked,
 )
 from .audit_logic import (
@@ -39,6 +40,7 @@ from .bounds_logic import (
 )
 from .fetch_service import fetch_metadata
 from .rewrite_logic import prepare_modified_text, remove_entries
+from .scope_logic import combine, depends, is_in_force, missing_extras, read_scope
 
 
 def _run_uv_lock(project_dir: Path) -> bool:
@@ -89,9 +91,14 @@ def evaluate_entry(
     verdict matches what `uv lock` does after `--fix` in the real project
     rather than a from-scratch resolution that upgrades everything.
     """
-    unlocked = judge_unlocked(entry, needs_build=targets.needs_build)
-    if unlocked is not None:
-        return unlocked
+    scope = read_scope(entry) if is_scoped(entry) else None
+    if scope is None and is_scoped(entry):
+        return Result(status="skip", value="(scoped)")
+    asked = [entry] if scope is None else [str(r) for r in scope.requirements]
+    for each in asked:
+        unlocked = judge_unlocked(each, needs_build=targets.needs_build)
+        if unlocked is not None:
+            return unlocked
 
     modified_text = prepare_modified_text(
         targets.text,
@@ -113,10 +120,33 @@ def evaluate_entry(
     except OSError as e:
         return Result(status="error", value=f"(temporary copy failed: {e.strerror})")
 
-    req = Requirement(entry)
+    if scope is None:
+        return _judge_locked(targets, Requirement(entry), lock_doc)
+    if not is_in_force(scope, lock_doc):
+        return Result(status="prune", value="(unused)")
+    return combine(
+        [
+            (
+                req.name,
+                _judge_locked(targets, req, lock_doc)
+                if depends(scope, lock_doc, req.name)
+                else Result("keep", f"(added to {scope.package})"),
+            )
+            for req in scope.requirements
+        ]
+    )
+
+
+def _judge_locked(
+    targets: AuditTargets, req: Requirement, lock_doc: Mapping[str, object]
+) -> Result:
+    """Judge `req` by `lock_doc`, the resolution without it."""
     resolved = find_resolved_versions(lock_doc, req.name)
     installed = find_resolved_versions(targets.lock_doc, req.name)
     result = classify(req, resolved, installed)
+    extras = missing_extras(req, lock_doc) if resolved else []
+    if result.status == "prune" and extras:
+        return Result("keep", f"{result.value} (adds the extra {', '.join(extras)})")
     if result.status == "prune" and resolved:
         return _check_upper_bound(req, resolved, lock_doc) or result
     return result
@@ -127,14 +157,14 @@ def _check_upper_bound(
     resolved: Sequence[Version],
     lock_doc: Mapping[str, object],
 ) -> Result | None:
-    """Why `req` cannot be pruned for its upper bound; None when it can.
+    """Why `req` cannot be pruned for what it rules out; None when it can.
 
-    `lock_doc` is the resolution without the entry. Each upper bound must
-    be enforced by a range that some package in it declares. uv.lock has
+    `lock_doc` is the resolution without the entry. What is
+    ruled out above it must be out of a range that some package in it declares. uv.lock has
     those ranges only for local packages, so the rest are read from the
     index, and only when the local ones don't settle it.
     """
-    beyond = ranges_beyond(req.specifier)
+    beyond = ranges_beyond(req.specifier, resolved)
     consumers = find_consumers(lock_doc, req.name) if beyond else []
     for consumer in consumers:
         if consumer.ranges is not None:

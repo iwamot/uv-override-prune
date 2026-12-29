@@ -15,6 +15,7 @@ from uv_override_prune.rewrite_logic import (
     _patterns,
     _texts,
     dynamic_build_fields,
+    entry_text,
     get_uv_array,
     pin_dynamic_version,
     prepare_modified_text,
@@ -492,3 +493,53 @@ def test_a_table_is_found_only_where_every_step_is_a_table():
     doc = tomlkit.parse(tomlkit.dumps(document))
     for keys in sequences(["a", "b", "c", "x"], 3):
         assert _get_table(doc, *keys) == tables.get(tuple(keys))
+
+
+# Each row is what pyproject.toml holds, and the text it is shown by.
+WRITTEN_ENTRIES = [
+    ('"idna>=3.0"', "idna>=3.0"),
+    ("'idna>=3.0'", "idna>=3.0"),
+    (
+        "'click>=8.0; python_version >= \"3.10\"'",
+        'click>=8.0; python_version >= "3.10"',
+    ),
+    ('"not a valid req"', "not a valid req"),
+    *(
+        (table, table)
+        for table in (
+            '{ package = { name = "httpx" }, dependencies = ["anyio>=4.0"] }',
+            '{package={name="httpx"},dependencies=[]}',
+        )
+    ),
+]
+
+
+def test_entries_are_shown_as_their_requirement_or_as_the_table_is_written():
+    for section, rows in product(SECTIONS, sequences(WRITTEN_ENTRIES, 2)):
+        listed = ", ".join(written for written, _ in rows)
+        doc = tomlkit.parse(f"[tool.uv]\n{section} = [{listed}]\n")
+        shown = [entry_text(item) for item in doc["tool"]["uv"][section]]
+        assert shown == [text for _, text in rows]
+
+
+def test_a_scoped_override_is_removed_by_its_text_and_the_rest_stays():
+    tables = [
+        '{ package = { name = "httpx" }, dependencies = ["anyio>=4.0"] }',
+        '{package={name="httpx"},dependencies=["anyio>=4.0"]}',
+    ]
+    entries = [*tables, '"anyio>=4.0"']
+    for section, rows in product(SECTIONS, sequences(entries, 3)):
+
+        def written(rows: list[str], section: str = section) -> str:
+            lines = "".join(f"  {row}, # note\n" for row in rows)
+            return f"# Settings.\n[tool.uv]\n{section} = [\n{lines}]\n"
+
+        for table in tables:
+            left = tomlkit.parse(written([row for row in rows if row != table]))
+            text = prepare_modified_text(written(rows), section, table, Path("/"))
+            assert tomlkit.parse(text) == left
+            taken = remove_entries(
+                written(rows), {section: [table] * rows.count(table)}
+            )
+            assert tomlkit.parse(taken) == left
+            assert taken.startswith("# Settings.\n[tool.uv]\n")

@@ -11,7 +11,6 @@ from uv_override_prune.audit_logic import (
     AuditReport,
     AuditTargets,
     EntryResult,
-    _entry_text,
     find_targets,
     judge_upper_bound,
 )
@@ -101,33 +100,6 @@ def test_a_project_without_a_lockfile_has_an_empty_lock():
         assert targets(lock_text=tomlkit.dumps(lock)).lock_doc == lock
 
 
-# Each row is what pyproject.toml holds, and the text it is shown by.
-WRITTEN_ENTRIES = [
-    ('"idna>=3.0"', "idna>=3.0"),
-    ("'idna>=3.0'", "idna>=3.0"),
-    (
-        "'click>=8.0; python_version >= \"3.10\"'",
-        'click>=8.0; python_version >= "3.10"',
-    ),
-    ('"not a valid req"', "not a valid req"),
-    *(
-        (table, table)
-        for table in (
-            '{ package = { name = "httpx" }, dependencies = ["anyio>=4.0"] }',
-            '{package={name="httpx"},dependencies=[]}',
-        )
-    ),
-]
-
-
-def test_entries_are_shown_as_their_requirement_or_as_the_table_is_written():
-    for section, rows in product(SECTIONS, sequences(WRITTEN_ENTRIES, 2)):
-        listed = ", ".join(written for written, _ in rows)
-        doc = tomlkit.parse(f"[tool.uv]\n{section} = [{listed}]\n")
-        shown = [_entry_text(item) for item in doc["tool"]["uv"][section]]
-        assert shown == [text for _, text in rows]
-
-
 def test_the_sections_a_project_has_are_found_with_their_entries_in_order():
     rows = [["idna>=3", "not a valid req"], ["idna>=3"], []]
     # None is a section the project does not have.
@@ -168,3 +140,15 @@ def test_an_upper_bound_holds_an_entry_unless_nothing_past_it_is_reachable():
         else:
             ordered = [v for v in ("1.9", "1.10", "2.0") if Version(v) in resolved]
             assert told == ", ".join(ordered)
+
+
+def test_a_version_that_is_excluded_is_told_from_an_upper_bound():
+    excluded = [SpecifierSet("==3"), SpecifierSet("==3.*")]
+    for beyond in sequences([*excluded, SpecifierSet(">=4")], 3):
+        verdict = judge_upper_bound([Version("2.0")], beyond, [], [])
+        if not beyond:
+            assert verdict is None
+            continue
+        above = any(b not in excluded for b in beyond)
+        reason = "go past the upper bound" if above else "reach an excluded version"
+        assert verdict == Result("keep", f"2.0 (may {reason} later)")
