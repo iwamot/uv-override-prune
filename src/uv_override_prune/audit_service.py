@@ -34,6 +34,7 @@ from .bounds_logic import (
     find_consumers,
     ranges_beyond,
     ranges_in_metadata,
+    settle_locally,
     still_reachable,
 )
 from .fetch_service import fetch_metadata
@@ -158,17 +159,13 @@ def _check_upper_bound(
     """
     beyond = ranges_beyond(req.specifier, resolved)
     consumers = find_consumers(lock_doc, req.name) if beyond else []
-    for consumer in consumers:
-        if consumer.ranges is not None:
-            beyond = still_reachable(consumer.ranges, beyond)
+    beyond, unread = settle_locally(beyond, consumers)
 
     unavailable: list[str] = []
     failed: list[str] = []
-    for consumer in consumers:
+    for consumer in unread:
         if not beyond:
             break
-        if consumer.ranges is not None:
-            continue
         url = consumer.metadata_url
         try:
             data = None if url is None else fetch_metadata(url)
@@ -189,8 +186,8 @@ def evaluate_section(
     targets: AuditTargets,
     section_key: str,
     items: Sequence[str],
-) -> Iterator[Result]:
-    """Evaluate the entries of one section, yielding a Result per entry.
+) -> Iterator[EntryResult]:
+    """Evaluate the entries of one section, yielding each with its result.
 
     Entries that restate an earlier entry in the same section are
     prunable as "(duplicate)" without running `uv lock`; see
@@ -199,9 +196,10 @@ def evaluate_section(
     duplicates = duplicate_indexes(items)
     for i, raw in enumerate(items):
         if i in duplicates:
-            yield Result(status="prune", value="(duplicate)")
+            result = Result(status="prune", value="(duplicate)")
         else:
-            yield evaluate_entry(targets, section_key, raw)
+            result = evaluate_entry(targets, section_key, raw)
+        yield EntryResult(section=section_key, entry=raw, result=result)
 
 
 def audit(pyproject_path: Path | str) -> AuditReport:
@@ -213,14 +211,13 @@ def audit(pyproject_path: Path | str) -> AuditReport:
     its upper bound later.
     """
     targets = load_targets(pyproject_path)
-    entries: list[EntryResult] = []
-    for section, items in targets.sections:
-        results = evaluate_section(targets, section, items)
-        for raw, result in zip(items, results, strict=True):
-            entries.append(
-                EntryResult(section=section, entry=raw, result=result),
-            )
-    return AuditReport(entries=tuple(entries))
+    return AuditReport(
+        entries=tuple(
+            entry
+            for section, items in targets.sections
+            for entry in evaluate_section(targets, section, items)
+        )
+    )
 
 
 def apply_fix(

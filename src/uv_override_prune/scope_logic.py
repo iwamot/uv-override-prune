@@ -11,8 +11,7 @@ from packaging.version import InvalidVersion, Version
 from tomlkit.exceptions import ParseError
 
 from .analyze_logic import Result, find_resolved_versions, is_scoped, judge_unlocked
-
-Table = Mapping[str, object]
+from .lock_logic import Table, tables
 
 
 @dataclass(frozen=True)
@@ -100,7 +99,7 @@ def missing_extras(req: Requirement, lock_doc: Table) -> list[str]:
     """The extras of an entry that no locked package asks for."""
     asked = {
         canonicalize_name(str(extra))
-        for package in _tables(lock_doc, "package")
+        for package in tables(lock_doc, "package")
         for edge in _edges(package)
         if _same(edge["name"], req.name)
         for extra in cast(Sequence[object], edge.get("extra", []))
@@ -122,7 +121,7 @@ def combine(judged: Sequence[tuple[str, Result]]) -> Result:
 
 
 def _scoped_to(scope: Scope, lock_doc: Table) -> Iterator[Table]:
-    for package in _tables(lock_doc, "package"):
+    for package in tables(lock_doc, "package"):
         if _same(package["name"], scope.package) and (
             scope.version is None
             # A local package that declares its version dynamic has none in
@@ -135,15 +134,11 @@ def _scoped_to(scope: Scope, lock_doc: Table) -> Iterator[Table]:
 
 def _edges(package: Table) -> Iterator[Table]:
     """What a locked package depends on, with its extras and groups."""
-    yield from _tables(package, "dependencies")
+    yield from tables(package, "dependencies")
     for kind in ("optional-dependencies", "dev-dependencies"):
         for listed in cast(Mapping[str, Sequence[Table]], package.get(kind, {})):
-            yield from _tables(cast(Table, package[kind]), listed)
+            yield from tables(cast(Table, package[kind]), listed)
 
 
 def _same(name: object, other: str) -> bool:
     return canonicalize_name(str(name)) == canonicalize_name(other)
-
-
-def _tables(parent: Table, key: str) -> Sequence[Table]:
-    return cast(Sequence[Table], parent.get(key, []))

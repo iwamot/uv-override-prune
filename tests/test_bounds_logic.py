@@ -15,11 +15,10 @@ from uv_override_prune.bounds_logic import (
     _name,
     _ranges_in_force,
     _ranges_in_requirements,
-    _table,
-    _tables,
     find_consumers,
     ranges_beyond,
     ranges_in_metadata,
+    settle_locally,
     still_reachable,
 )
 
@@ -117,6 +116,30 @@ def test_a_range_is_reachable_unless_all_declared_ranges_stay_out_of_it():
             for b in beyond
             if not declared or any(reach[b] & reach[d] for d in declared)
         ], declared
+
+
+def test_only_those_whose_ranges_are_not_in_the_lock_are_left_to_be_read():
+    bounds = [SpecifierSet(">=3.dev0"), SpecifierSet(">=4.dev0")]
+    # Each row is a consumer and the bounds that its ranges leave reachable.
+    # uv.lock has the ranges of local packages only, and a package that puts
+    # no range on the target leaves everything reachable.
+    rows = [
+        (Consumer("local", (SpecifierSet("<3"),), None), []),
+        (Consumer("wider", (SpecifierSet("<4"),), None), bounds[:1]),
+        (Consumer("split", (SpecifierSet("<3"), SpecifierSet("<4")), None), bounds[:1]),
+        (Consumer("free", (SpecifierSet(),), None), bounds),
+        (Consumer("none", (), None), bounds),
+        (Consumer("served", None, "https://x/1.metadata"), bounds),
+        (Consumer("source", None, None), bounds),
+    ]
+    for beyond, chosen in product((bounds, bounds[1:], []), sequences(rows, 3)):
+        left, unread = settle_locally(beyond, [consumer for consumer, _ in chosen])
+        # Every range holds at once, so each may rule out more.
+        assert left == [b for b in beyond if all(b in kept for _, kept in chosen)]
+        # Nothing is to be downloaded once nothing is left to be ruled out.
+        assert [c.name for c in unread] == [
+            c.name for c, _ in chosen if left and c.name in ("served", "source")
+        ]
 
 
 # Each row is a requirement, the range it puts on foo-bar if it is about
@@ -491,19 +514,3 @@ def test_the_project_is_what_is_locked_from_its_own_directory():
 def test_names_are_the_same_in_every_spelling():
     for name, first, second in product(("Foo", "FOO", "foo"), "-_.", ("-", "_", "--")):
         assert _name({"name": f"{name}{first}bar{second}x"}) == "foo-bar-x"
-
-
-def test_a_table_that_is_not_there_reads_as_empty():
-    for key, value in product(("a", "b"), ({}, {"x": 1})):
-        assert _table({"a": value}, key) == (value if key == "a" else {})
-
-
-def test_a_list_that_is_not_there_reads_as_empty():
-    for key, size in product(("a", "b"), range(3)):
-        held = [{"x": i} for i in range(size)]
-        parent = {"a": held}
-        found = _tables(parent, key)
-        assert found == (held if key == "a" else [])
-        # The list is the caller's to extend.
-        found.append({})
-        assert parent == {"a": [{"x": i} for i in range(size)]}
