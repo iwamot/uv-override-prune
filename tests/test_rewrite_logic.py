@@ -12,6 +12,7 @@ from uv_override_prune.rewrite_logic import (
     _get_table,
     _index_locations,
     _paths,
+    _patterns,
     _texts,
     dynamic_build_fields,
     get_uv_array,
@@ -173,8 +174,13 @@ PATH_HOLDERS = [
     {"tool": {"uv": {"sources": {"a": {"path": "path 3"}, "b": {"git": "none"}}}}},
     {"tool": {"uv": {"sources": {"a": [{"path": "path 4"}, {"path": "path 5"}]}}}},
     {"tool": {"uv": {"sources": {"a": [{"index": "none"}, {"path": 1}]}}}},
-    {"tool": {"uv": {"workspace": {"members": ["path 6", "path 7"]}}}},
-    {"tool": {"uv": {"workspace": {"exclude": ["path 8"], "members": []}}}},
+    {"tool": {"uv": {"workspace": {"members": ["none"]}}}},
+    {"tool": {"other": {"path": "none", "members": ["none"]}}},
+]
+PATTERN_HOLDERS = [
+    {"tool": {"uv": {"workspace": {"members": ["path 1", "path 2"]}}}},
+    {"tool": {"uv": {"workspace": {"exclude": ["path 3"], "members": []}}}},
+    {"tool": {"uv": {"sources": {"a": {"path": "none"}}}}},
     {"tool": {"other": {"path": "none", "members": ["none"]}}},
 ]
 INDEX_HOLDERS = [
@@ -192,6 +198,29 @@ def test_every_path_of_a_document_is_found_and_nothing_else():
         doc = tomlkit.parse(tomlkit.dumps(holder))
         found = [str(held[key]) for held, key in _paths(doc)]
         assert sorted(found) == sorted(set(re.findall(r"path \d", str(holder))))
+
+
+def test_every_pattern_of_a_document_is_found_and_nothing_else():
+    for holder in PATTERN_HOLDERS:
+        doc = tomlkit.parse(tomlkit.dumps(holder))
+        found = [str(held[key]) for held, key in _patterns(doc)]
+        assert sorted(found) == sorted(set(re.findall(r"path \d", str(holder))))
+
+
+def test_a_rewritten_pattern_names_what_it_named_in_its_directory(tmp_path):
+    patterns = ["packages/*", "packages/[ab]", "./packages/a", "*", "packages/?", "no"]
+    # Each has a sibling that its name would match as a pattern.
+    for name in ["plain", "a[b]c", "abc", "st*r", "star", "wh?t", "what", "[!x]", "y"]:
+        directory = tmp_path / name
+        for package in ("a", "b", "cc"):
+            (directory / "packages" / package).mkdir(parents=True)
+        workspace = {"members": patterns, "exclude": patterns}
+        text = tomlkit.dumps({"tool": {"uv": {"workspace": workspace}}})
+        rewritten = tomlkit.parse(rewrite_paths(text, directory)).unwrap()
+        for found in rewritten["tool"]["uv"]["workspace"].values():
+            for pattern, absolute in zip(patterns, found, strict=True):
+                named = {*Path("/").glob(absolute.removeprefix("/"))}
+                assert named == {*directory.glob(pattern)}
 
 
 def test_every_location_of_an_index_is_found_and_nothing_else():
