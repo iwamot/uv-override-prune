@@ -79,6 +79,13 @@ def targets(text: str = "", lock_text: str | None = None) -> AuditTargets:
     return AuditTargets(text=text, base_dir=Path("/"), lock_text=lock_text, sections=())
 
 
+def test_a_project_has_entries_when_one_of_its_sections_does():
+    for held in sequences([(), ("foo>=1.0",), ("foo>=1.0", "bar")], 2):
+        sections = tuple(zip(SECTIONS, held, strict=False))
+        project = AuditTargets("", Path("/"), None, sections)
+        assert project.has_entries == (held not in ([], [()], [(), ()]))
+
+
 def test_a_project_needs_a_build_when_resolution_reads_a_dynamic_field():
     read = ["dependencies", "optional-dependencies", "requires-python"]
     for chosen in sequences([*read, "version", "readme"], 2):
