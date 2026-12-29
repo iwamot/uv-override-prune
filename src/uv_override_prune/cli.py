@@ -81,10 +81,9 @@ def main() -> int:
     entries: list[EntryResult] = []
     for section, items in targets.sections:
         print(f"=== {section} ({counted(items)}) ===")
-        results = evaluate_section(targets, section, items)
-        for entry, result in zip(items, results, strict=True):
-            entries.append(EntryResult(section=section, entry=entry, result=result))
-            print(entry_line(entry, result, items))
+        for entry in evaluate_section(targets, section, items):
+            entries.append(entry)
+            print(entry_line(entry.entry, entry.result, items))
         print()
 
     report = AuditReport(entries=tuple(entries))

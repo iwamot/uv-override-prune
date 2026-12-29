@@ -30,7 +30,7 @@ from packaging.version import Version
 
 from uv_override_prune import fetch_service
 from uv_override_prune.analyze_logic import Result as Verdict
-from uv_override_prune.audit_logic import AuditReport, AuditTargets
+from uv_override_prune.audit_logic import AuditReport, AuditTargets, EntryResult
 from uv_override_prune.audit_service import (
     _check_upper_bound,
     _judge_locked,
@@ -257,16 +257,20 @@ def test_a_copy_of_an_entry_is_prunable_whatever_fails_for_the_first(project):
         reset=[fetch_service.fetch_metadata.cache_clear],
     )
 
-    assert [r.status for r in happy.return_value] == ["prune"] * 3
+    assert [e.status for e in happy.return_value] == ["prune"] * 3
 
-    def the_copy_is_prunable(result: Result[Iterator[Verdict]]):
+    def the_copy_is_prunable(result: Result[Iterator[EntryResult]]):
         *_, copy = result.return_value
-        assert copy == Verdict("prune", "(duplicate)")
+        assert copy == EntryResult(
+            "override-dependencies", items[-1], Verdict("prune", "(duplicate)")
+        )
 
     def the_others_are_evaluated_each_on_its_own(
-        result: Result[Iterator[Verdict]],
+        result: Result[Iterator[EntryResult]],
     ):
-        errors = Counter(r.value for r in result.return_value if r.status == "error")
+        errors = Counter(
+            e.result.value for e in result.return_value if e.status == "error"
+        )
         assert errors == errors_due(result)
 
     check(failed, the_copy_is_prunable, the_others_are_evaluated_each_on_its_own)

@@ -6,7 +6,7 @@ the declared ranges that would enforce it in the entry's place.
 """
 
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import cast
 
@@ -16,7 +16,7 @@ from packaging.specifiers import Specifier, SpecifierSet
 from packaging.utils import canonicalize_name
 from packaging.version import Version
 
-Table = Mapping[str, object]
+from .lock_logic import Table, table, tables
 
 
 @dataclass(frozen=True)
@@ -161,18 +161,18 @@ def find_consumers(lock_doc: Table, pkg: str) -> list[Consumer]:
     be pruned in the same run on the strength of this entry.
     """
     target = canonicalize_name(pkg)
-    manifest = _table(lock_doc, "manifest")
-    if any(_mentions(o, target) for o in _tables(manifest, "overrides")):
+    manifest = table(lock_doc, "manifest")
+    if any(_mentions(o, target) for o in tables(manifest, "overrides")):
         return []
 
-    groups = _table(manifest, "dependency-groups")
+    groups = table(manifest, "dependency-groups")
     # Groups of a pyproject.toml without [project] belong to no package.
     project_groups: Table = {
         "name": "(dependency-groups)",
         "dev-dependencies": groups,
         "metadata": {"requires-dev": groups},
     }
-    packages = [*_tables(lock_doc, "package"), project_groups]
+    packages = [*tables(lock_doc, "package"), project_groups]
     by_name: dict[str, list[int]] = {}
     for i, p in enumerate(packages):
         by_name.setdefault(_name(p), []).append(i)
@@ -191,7 +191,7 @@ def find_consumers(lock_doc: Table, pkg: str) -> list[Consumer]:
     pending = [(i, "") for i in roots]
     if joint:
         for i in roots:
-            extras = _table(packages[i], "optional-dependencies")
+            extras = table(packages[i], "optional-dependencies")
             pending += [(i, extra) for extra in extras]
     seen: set[tuple[int, str]] = set()
     consumers: set[int] = set()
@@ -203,12 +203,12 @@ def find_consumers(lock_doc: Table, pkg: str) -> list[Consumer]:
         index, extra = node
         package = packages[index]
         if extra:
-            edges = _tables(_table(package, "optional-dependencies"), extra)
+            edges = tables(table(package, "optional-dependencies"), extra)
         else:
-            edges = _tables(package, "dependencies")
+            edges = tables(package, "dependencies")
             if index in roots and joint:
-                dev = _table(package, "dev-dependencies")
-                edges += [e for group in dev for e in _tables(dev, group)]
+                dev = table(package, "dev-dependencies")
+                edges += [e for group in dev for e in tables(dev, group)]
         for edge in edges:
             if "marker" in edge:
                 continue
@@ -229,18 +229,18 @@ def _consumer(
     package: Table, manifest: Table, target: str, *, with_groups: bool
 ) -> Consumer:
     name = str(package["name"])
-    for override in _tables(manifest, "dependency-metadata"):
+    for override in tables(manifest, "dependency-metadata"):
         if _name(override) == _name(package) and (
             override.get("version") in (None, package.get("version"))
         ):
             declared = cast(list[str], override.get("requires-dist", []))
             return Consumer(name, _ranges_in_requirements(declared, target), None)
     if "metadata" in package:
-        metadata = _table(package, "metadata")
-        lines = _tables(metadata, "requires-dist")
+        metadata = table(package, "metadata")
+        lines = tables(metadata, "requires-dist")
         if with_groups:
-            dev = _table(metadata, "requires-dev")
-            lines += [line for group in dev for line in _tables(dev, group)]
+            dev = table(metadata, "requires-dev")
+            lines += [line for group in dev for line in tables(dev, group)]
         return Consumer(
             name,
             _ranges_in_force(
@@ -250,30 +250,37 @@ def _consumer(
             ),
             None,
         )
-    urls = [str(w.get("url", "")) for w in _tables(package, "wheels")]
+    urls = [str(w.get("url", "")) for w in tables(package, "wheels")]
     served = [f"{url}.metadata" for url in urls if url.startswith("https://")]
     return Consumer(name, None, served[0] if served else None)
+
+
+def settle_locally(
+    beyond: Sequence[SpecifierSet], consumers: Sequence[Consumer]
+) -> tuple[list[SpecifierSet], list[Consumer]]:
+    """What the ranges in uv.lock leave reachable, and who may still limit it.
+
+    The consumers are those whose ranges uv.lock does not record. There are
+    none when nothing is left for them to rule out.
+    """
+    left = list(beyond)
+    for consumer in consumers:
+        if consumer.ranges is not None:
+            left = still_reachable(consumer.ranges, left)
+    return left, [c for c in consumers if c.ranges is None] if left else []
 
 
 def _mentions(override: Table, target: str) -> bool:
     """Whether an override, scoped to a package or not, sets `target`."""
     if "package" in override:
-        return any(_name(d) == target for d in _tables(override, "dependencies"))
+        return any(_name(d) == target for d in tables(override, "dependencies"))
     return _name(override) == target
 
 
 def _is_project(package: Table) -> bool:
-    source = _table(package, "source")
+    source = table(package, "source")
     return "." in (source.get("virtual"), source.get("editable"))
 
 
-def _name(table: Table) -> str:
-    return canonicalize_name(str(table["name"]))
-
-
-def _table(parent: Table, key: str) -> Table:
-    return cast(Table, parent.get(key, {}))
-
-
-def _tables(parent: Table, key: str) -> list[Table]:
-    return list(cast(Sequence[Table], parent.get(key, [])))
+def _name(named: Table) -> str:
+    return canonicalize_name(str(named["name"]))
