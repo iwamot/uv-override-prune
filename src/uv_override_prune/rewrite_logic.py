@@ -4,6 +4,7 @@ Each takes the text and returns it changed. Comments and formatting on
 untouched lines are preserved.
 """
 
+import glob
 import re
 from collections.abc import MutableMapping
 from pathlib import Path
@@ -36,6 +37,11 @@ def rewrite_paths(text: str, original_dir: Path) -> str:
     doc = tomlkit.parse(text)
     for held, key in _paths(doc):
         held[key] = _absolute(str(held[key]), original_dir)
+    # The directory is a path and not a pattern, so what a glob would read in
+    # its name is escaped.
+    pattern_dir = Path(glob.escape(str(original_dir)))
+    for held, key in _patterns(doc):
+        held[key] = _absolute(str(held[key]), pattern_dir)
     for held, key in _index_locations(doc):
         location = str(held[key])
         if not _URL.match(location):
@@ -54,7 +60,6 @@ def _paths(doc: TOMLDocument) -> list[_Place]:
     """Where the document has a path."""
     project = _get_table(doc, "project") or {}
     sources = _get_table(doc, "tool", "uv", "sources") or {}
-    workspace = _get_table(doc, "tool", "uv", "workspace") or {}
     return [
         *_texts(project, "readme"),
         *_texts(project.get("readme"), "file"),
@@ -65,9 +70,13 @@ def _paths(doc: TOMLDocument) -> list[_Place]:
             for each in (source if isinstance(source, list) else [source])
             for place in _texts(each, "path")
         ),
-        *_texts(workspace, "members"),
-        *_texts(workspace, "exclude"),
     ]
+
+
+def _patterns(doc: TOMLDocument) -> list[_Place]:
+    """Where the document has a glob pattern of paths."""
+    workspace = _get_table(doc, "tool", "uv", "workspace") or {}
+    return [*_texts(workspace, "members"), *_texts(workspace, "exclude")]
 
 
 def _index_locations(doc: TOMLDocument) -> list[_Place]:
