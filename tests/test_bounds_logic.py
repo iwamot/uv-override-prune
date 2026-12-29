@@ -264,6 +264,14 @@ def test_only_an_undecodable_requirement_leaves_the_ranges_unknown():
         assert found == (None if extra == invalid else (SpecifierSet("<3"),)), text
 
 
+def test_an_answer_that_is_no_metadata_leaves_the_ranges_unknown():
+    # What an index, or a proxy before it, may answer with in place of the file.
+    page = b"<!DOCTYPE html>\n<html><head><title>Sign in</title></head></html>\n"
+    notice = b"Sign in: https://login.example\n"
+    for answer in (b"", b"\n", page, notice, b'{"error": "sign in"}'):
+        assert ranges_in_metadata(answer, "foo-bar") is None, answer
+
+
 def test_ranges_behind_markers_count_only_when_no_other_is_given():
     for rows in sequences(
         list(product(["", "<3", ">=2,<3", ">=2.5"], [False, True])), 3

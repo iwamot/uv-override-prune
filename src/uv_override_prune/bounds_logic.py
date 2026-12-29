@@ -97,9 +97,11 @@ def ranges_in_metadata(data: bytes, target: str) -> tuple[SpecifierSet, ...] | N
 
     None when they cannot be read. The document is taken as bytes because
     old ones may have text that is not UTF-8, often in the author's name.
+    One without a name is no metadata, such as a page to sign in that the
+    download was sent on to.
     """
     raw, unparsed = parse_email(data)
-    if "requires-dist" in unparsed:
+    if "name" not in raw or "requires-dist" in unparsed:
         return None
     return _ranges_in_requirements(raw.get("requires_dist", []), target)
 

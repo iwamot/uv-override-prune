@@ -1,5 +1,5 @@
 """What the command prints and ends with, also when it cannot read or write
-the project's files, or cannot make out what it read.
+the project's files, cannot make out what it read, or cannot print.
 
 Exit code 1 says that prunable entries were found, and it is also what Python
 ends with after a traceback. Whatever fails, the command must say so on stderr
@@ -52,6 +52,9 @@ NOT_TOML = {
 }
 NO_SPACE = Failure(OSError(errno.ENOSPC, "No space left on device"))
 NO_FILE = Failure(False, label="no such file")
+# What Python 3.12 raises for a file in a directory that is closed to the user.
+CLOSED = Failure(PermissionError(errno.EACCES, "Permission denied"))
+NOT_PRINTED = Failure(BrokenPipeError(errno.EPIPE, "Broken pipe"))
 NO_UV = Failure(None, label="uv not found")
 TOLD = {
     UNREADABLE: "Input/output error",
@@ -59,8 +62,21 @@ TOLD = {
     **NOT_TOML,
     NO_SPACE: "No space left on device",
     NO_FILE: "File not found: ",
+    CLOSED: "Permission denied",
+    NOT_PRINTED: "Broken pipe",
     NO_UV: "uv not found on PATH",
 }
+
+
+class Output(StringIO):
+    """A standard output that tells whether it was closed, and can still be
+    read then."""
+
+    ended = False
+
+    def close(self) -> None:
+        self.ended = True
+
 
 NO_ENTRIES = """\
 === override-dependencies (0 entries) ===
@@ -129,7 +145,7 @@ def test_the_command_tells_what_it_found_or_what_failed(
     path = tmp_path / shown
     path.parent.mkdir(exist_ok=True)
     args = [*([given] if given else []), *(["--fix"] if fixing else [])]
-    out, err = StringIO(), StringIO()
+    out, err = Output(), StringIO()
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "argv", ["uv-override-prune", *args])
     monkeypatch.setattr(sys, "stdout", out)
@@ -139,6 +155,7 @@ def test_the_command_tells_what_it_found_or_what_failed(
         path.write_text(project(*entries))
         if locked:
             path.with_name("uv.lock").write_text("version = 1\n")
+        out.ended = False
         for stream in (out, err):
             stream.seek(0)
             stream.truncate()
@@ -146,7 +163,7 @@ def test_the_command_tells_what_it_found_or_what_failed(
     runs = run(
         main,
         [
-            Patch(Path.exists, failures=[NO_FILE]),
+            Patch(Path.exists, failures=[NO_FILE, CLOSED]),
             Patch(shutil.which, failures=[NO_UV]),
             Patch(Path.read_text, failures=[UNREADABLE, NOT_UTF8, *NOT_TOML]),
             Patch(Path.read_bytes, failures=[UNREADABLE]),
@@ -154,6 +171,7 @@ def test_the_command_tells_what_it_found_or_what_failed(
             Patch(Path.write_bytes, failures=[NO_SPACE]),
             Patch(shutil.copymode, failures=[NO_SPACE]),
             Patch(Path.replace, failures=[NO_SPACE]),
+            Patch(out.write, failures=[NOT_PRINTED]),
         ],
         reset=[start_afresh],
     )
@@ -182,13 +200,22 @@ def test_the_command_tells_what_it_found_or_what_failed(
             assert " at line " in err.getvalue()
             assert out.getvalue() == ""
 
-    def the_project_is_as_it_was(result: Result[int]):
-        assert path.read_text() == project(*entries)
+    def the_project_is_as_it_was_unless_only_telling_of_the_fix_failed(
+        result: Result[int],
+    ):
+        fixed = any(not call.failure for call in result.calls(to=Path.replace))
+        assert path.read_text() == project(*(left if fixed else entries))
+        assert not fixed or NOT_PRINTED in result.failures()
+
+    def nothing_is_left_to_print_as_python_ends(result: Result[int]):
+        if NOT_PRINTED in result.failures():
+            assert out.ended
 
     check(
         runs,
         the_command_ends_with_2,
         the_failure_is_told_on_stderr,
-        the_project_is_as_it_was,
+        the_project_is_as_it_was_unless_only_telling_of_the_fix_failed,
+        nothing_is_left_to_print_as_python_ends,
         a_text_that_is_not_toml_is_told_with_its_line_and_audited_no_further,
     )
