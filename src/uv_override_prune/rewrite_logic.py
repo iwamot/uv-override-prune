@@ -29,11 +29,11 @@ def entry_text(item: Item) -> str:
     """The text an entry is shown and matched by.
 
     A string entry is its requirement. A scoped override is a table, so
-    it is kept as written in pyproject.toml.
+    it is kept as written in pyproject.toml. Either may span lines, and is
+    the same text whichever line endings the file has.
     """
-    if isinstance(item, InlineTable):
-        return item.as_string()
-    return str(item)
+    text = item.as_string() if isinstance(item, InlineTable) else str(item)
+    return text.replace("\r\n", "\n")
 
 
 def rewrite_paths(text: str, original_dir: Path) -> str:
@@ -184,13 +184,18 @@ def _absolute(path: str, original_dir: Path) -> str:
 
 
 def remove_entries(text: str, by_section: dict[str, list[str]]) -> str:
-    """Remove the given entries from the override/constraint arrays."""
-    doc = tomlkit.parse(text)
+    """Remove the given entries from the override/constraint arrays.
+
+    A BOM at the start of the text stays there.
+    """
+    toml = text.removeprefix("\ufeff")
+    bom = text[: len(text) - len(toml)]
+    doc = tomlkit.parse(toml)
     for section_key, entries in by_section.items():
         arr = get_uv_array(doc, section_key)
         for entry in entries:
             del arr[[entry_text(item) for item in arr].index(entry)]
-    return tomlkit.dumps(doc)
+    return bom + tomlkit.dumps(doc)
 
 
 def _is_text(entry: str) -> Callable[[str], bool]:

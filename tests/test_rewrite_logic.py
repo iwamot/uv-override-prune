@@ -463,6 +463,34 @@ def test_removing_entries_leaves_the_rest_as_it_is_written():
                 assert f"# kept: {entry}\n" in result
 
 
+def test_removing_an_entry_leaves_the_line_endings_and_the_bom_as_they_are():
+    # Each row is an entry as text and as written. TOML ends a line with LF or
+    # CRLF, and lets a table or a string of three quotes span lines.
+    table = '{ package = { name = "a" },\n  dependencies = ["b>=1",\n  "c"] }'
+    entries = [
+        ("foo>=1.0", '"foo>=1.0"'),
+        ("bar>=1,\n<2", '"""bar>=1,\n<2"""'),
+        (table, table),
+    ]
+    for rows, ending, bom in product(
+        sequences(entries, 3), ("\n", "\r\n"), ("", "\ufeff")
+    ):
+
+        def written(
+            rows: list[tuple[str, str]], ending: str = ending, bom: str = bom
+        ) -> str:
+            lines = "".join(f"  {row}, # note\n" for _, row in rows)
+            text = f"# Settings.\n[tool.uv]\n{SECTIONS[0]} = [\n{lines}]\nx = 1\n"
+            return bom + text.replace("\n", ending)
+
+        # An entry is known by its text in a reading that has only LF.
+        for at, (entry, _) in enumerate(rows):
+            if entry in [text for text, _ in rows[:at]]:
+                continue
+            result = remove_entries(written(rows), {SECTIONS[0]: [entry]})
+            assert result == written(rows[:at] + rows[at + 1 :])
+
+
 def test_a_build_is_needed_only_for_the_dynamic_fields_that_resolution_reads():
     read = ["dependencies", "optional-dependencies", "requires-python"]
     unread = ["version", "description", "classifiers", "readme", "license", "urls"]

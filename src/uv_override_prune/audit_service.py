@@ -67,7 +67,8 @@ def load_targets(pyproject_path: Path | str) -> AuditTargets:
     need to know up front how many entries an audit will process.
     """
     path = Path(pyproject_path).resolve()
-    text = path.read_text()
+    # uv takes a BOM at the start, which is no TOML.
+    text = path.read_text(encoding="utf-8-sig")
     lock_path = path.parent / "uv.lock"
     lock_text = lock_path.read_text() if lock_path.is_file() else None
     return find_targets(text, path.parent, lock_text)
@@ -228,18 +229,20 @@ def apply_fix(
 ) -> None:
     """Remove the given entries from pyproject.toml in place.
 
-    Comments and formatting on untouched lines are preserved by tomlkit.
+    Comments and formatting on untouched lines are preserved by tomlkit,
+    and so are the line endings, which reading or writing as text would
+    change.
     The new text is written beside the file and then put in its place, so
     a write that stops partway, as on a full disk, leaves the file as it
     was.
     """
     path = Path(pyproject_path).resolve()
-    text = remove_entries(path.read_text(), by_section)
+    text = remove_entries(path.read_bytes().decode(), by_section)
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     os.close(fd)
     written = Path(name)
     try:
-        written.write_text(text)
+        written.write_bytes(text.encode())
         shutil.copymode(path, written)
         written.replace(path)
     except BaseException:
