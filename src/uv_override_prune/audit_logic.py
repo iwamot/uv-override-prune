@@ -101,6 +101,20 @@ class AuditTargets:
         return tomlkit.parse(self.lock_text or "")
 
 
+def lock_environment(environment: Mapping[str, str]) -> dict[str, str]:
+    """The environment to run `uv lock` in, so that it resolves anew.
+
+    With UV_FROZEN, `uv lock` succeeds without resolving, so the copied
+    uv.lock, which still has the entry in force, would pass for the
+    resolution without it. With UV_LOCKED, any change to the copy fails.
+    """
+    return {
+        name: value
+        for name, value in environment.items()
+        if name not in ("UV_FROZEN", "UV_LOCKED")
+    }
+
+
 def find_targets(text: str, base_dir: Path, lock_text: str | None) -> AuditTargets:
     """Collect the override/constraint entries of a pyproject.toml's text."""
     doc = tomlkit.parse(text)

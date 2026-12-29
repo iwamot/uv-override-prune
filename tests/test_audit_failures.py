@@ -70,12 +70,16 @@ LOCKED = (FIXTURES / "uv.lock").read_text()
 INSTALLED = LOCKED.replace('version = "2.8.1"', 'version = "2.9.0"')
 
 
-def lock(args: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+def lock(
+    args: list[str], *, env: dict[str, str], **_: object
+) -> subprocess.CompletedProcess[bytes]:
     project = Path(args[args.index("--project") + 1])
+    # With this, uv would succeed and leave uv.lock as it is.
+    assert "UV_FROZEN" not in env
     # uv keeps the versions that are locked where it can, so it needs them.
     assert (project / "uv.lock").read_text() == INSTALLED
     (project / "uv.lock").write_bytes(LOCKED.encode())
-    return subprocess.CompletedProcess(args, 0, "", "")
+    return subprocess.CompletedProcess(args, 0, b"", b"")
 
 
 def download(url: str, **_: object) -> BytesIO:
@@ -87,7 +91,7 @@ LOCK = Patch(
     subprocess.run,
     fake=lock,
     failures=[
-        Failure(subprocess.CompletedProcess([], 1, "", "error"), label="exit 1"),
+        Failure(subprocess.CompletedProcess([], 1, b"", b"error"), label="exit 1"),
         Failure(subprocess.TimeoutExpired(["uv", "lock"], 180)),
         Failure(FileNotFoundError("uv")),
     ],
@@ -335,7 +339,8 @@ def test_an_upper_bound_is_not_dropped_on_metadata_that_was_not_read(entry, verd
     check(failed, the_reason_is_told)
 
 
-def test_a_lock_succeeds_only_when_uv_says_so(tmp_path):
+def test_a_lock_succeeds_only_when_uv_says_so(tmp_path, monkeypatch):
+    monkeypatch.setenv("UV_FROZEN", "1")
     happy, *failed = run(
         _run_uv_lock,
         args=[tmp_path],

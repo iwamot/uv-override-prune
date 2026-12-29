@@ -13,6 +13,7 @@ from uv_override_prune.audit_logic import (
     EntryResult,
     find_targets,
     judge_upper_bound,
+    lock_environment,
 )
 
 SECTIONS = ["override-dependencies", "constraint-dependencies"]
@@ -72,6 +73,17 @@ def test_prunable_entries_are_grouped_under_their_section():
                 for entry in entries
                 if entry in ENTRIES[:3] and entry.section == section
             ]
+
+
+def test_only_what_keeps_uv_lock_from_resolving_is_left_out_of_its_environment():
+    # uv takes both from the environment, also where they are off.
+    kept = {"PATH": "/bin", "UV_OFFLINE": "1", "UV_INDEX_URL": "https://index", "X": ""}
+    for frozen, locked in product((None, "", "0", "1", "true"), repeat=2):
+        given = {"UV_FROZEN": frozen, "UV_LOCKED": locked}
+        environment = kept | {k: v for k, v in given.items() if v is not None}
+        before = dict(environment)
+        assert lock_environment(environment) == kept
+        assert environment == before
 
 
 def targets(text: str = "", lock_text: str | None = None) -> AuditTargets:
