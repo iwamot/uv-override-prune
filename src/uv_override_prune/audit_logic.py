@@ -130,8 +130,8 @@ def judge_upper_bound(
 
     `beyond` is what is past the bound and still reachable without the entry.
     `failed` and `unavailable` name the packages whose ranges are not known,
-    and might rule it out: those whose metadata could not be read, and those
-    the index has none for.
+    and might rule it out: those whose metadata could not be downloaded, and
+    those that have none on the index or none that can be read.
     """
     if not beyond:
         return None

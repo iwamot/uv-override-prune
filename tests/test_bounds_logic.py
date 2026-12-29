@@ -146,14 +146,63 @@ def test_metadata_ranges_cover_every_environment():
     header = "Metadata-Version: 2.1\nName: parent\nVersion: 1.0\n"
     for rows in sequences(REQUIREMENTS, 3):
         text = header + "".join(f"Requires-Dist: {line}\n" for line, _, _ in rows)
-        found = ranges_in_metadata(text, "foo-bar")
+        found = ranges_in_metadata(text.encode(), "foo-bar")
+        assert found is not None
         assert [allowed(str(r)) for r in found] == ranges_told(rows), text
 
 
 def test_requirements_of_other_packages_put_no_range_on_the_target():
     for rows in sequences(REQUIREMENTS, 3):
         found = _ranges_in_requirements([line for line, _, _ in rows], "foo-bar")
+        assert found is not None
         assert [allowed(str(r)) for r in found] == ranges_told(rows), rows
+
+
+# Lines that are no valid requirement, each with whether it may be about
+# foo-bar. A name ends in a letter or a digit, and any case or run of `-_.`
+# in it is the same.
+MALFORMED = [
+    ("foo-bar (>dev)", True),
+    ("Foo_Bar(>=1.0.*)", True),
+    ("foo.bar >= 1.0 <2", True),
+    ("FOO--bar-(<3)", True),
+    ("foo-bar (<3); no_such_marker == '1'", True),
+    (">=1.0", True),
+    ("", True),
+    ("foo (>dev)", False),
+    ("foo-bar-baz (>dev)", False),
+    ("other >= 1.0 <2", False),
+]
+
+
+def test_a_malformed_line_leaves_the_ranges_unknown_only_if_about_the_target():
+    for (bad, about_target), rows, at in product(
+        MALFORMED, sequences(REQUIREMENTS, 2), range(3)
+    ):
+        lines = [line for line, _, _ in rows]
+        lines.insert(at, bad)
+        text = "Name: parent\n" + "".join(f"Requires-Dist: {x}\n" for x in lines)
+        for found in (
+            _ranges_in_requirements(lines, "foo-bar"),
+            ranges_in_metadata(text.encode(), "foo-bar"),
+        ):
+            if about_target:
+                assert found is None, lines
+            else:
+                assert found is not None, lines
+                assert [allowed(str(r)) for r in found] == ranges_told(rows), lines
+
+
+def test_only_an_undecodable_requirement_leaves_the_ranges_unknown():
+    # Metadata is to be UTF-8, so a byte that is not makes its field unreadable.
+    encoded, invalid = "é".encode(), b"\xe9"
+    for author, extra, body in product((encoded, invalid), repeat=3):
+        text = (
+            b"Name: parent\nAuthor: " + author + b"\nRequires-Dist: foo-bar<3\n"
+            b"Requires-Dist: other; extra == '" + extra + b"'\n\n" + body + b"\n"
+        )
+        found = ranges_in_metadata(text, "foo-bar")
+        assert found == (None if extra == invalid else (SpecifierSet("<3"),)), text
 
 
 def test_ranges_behind_markers_count_only_when_no_other_is_given():
