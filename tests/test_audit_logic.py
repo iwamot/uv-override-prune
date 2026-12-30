@@ -1,166 +1,283 @@
-from itertools import product
 from pathlib import Path
 
-import tomlkit
-from enumeration import sequences
-from packaging.specifiers import SpecifierSet
-from packaging.version import Version
+import pytest
 
-from uv_override_prune.analyze_logic import Result
+from uv_override_prune.analyze_logic import Result, Status
 from uv_override_prune.audit_logic import (
     AuditReport,
     AuditTargets,
     EntryResult,
     find_targets,
-    judge_upper_bound,
+    is_locked,
+    lock_command,
     lock_environment,
+    lock_path_beside,
+    temporary_prefix,
 )
 
-SECTIONS = ["override-dependencies", "constraint-dependencies"]
-# Text that TOML has to quote or escape, and text outside ASCII.
-NOTES = ["", 'say "hi" \\ bye', "日本語\nnext line"]
+OVERRIDES, CONSTRAINTS = "override-dependencies", "constraint-dependencies"
+PRUNE = EntryResult(OVERRIDES, "foo>=1.0", Result("prune", "2.0"))
+COPY = EntryResult(OVERRIDES, "foo>=1.0", Result("prune", "(duplicate)"))
+CONSTRAINT = EntryResult(CONSTRAINTS, "bar>=2.0", Result("prune", "2.0"))
+KEEP = EntryResult(OVERRIDES, "foo>=1.0", Result("keep", "0.9"))
+SKIP = EntryResult(OVERRIDES, "foo===1.0", Result("skip", "(has-marker)"))
+ERROR = EntryResult(CONSTRAINTS, "a b", Result("error", "parse error"))
+
+DEMO = Path("/demo")
 
 
-# Reports of up to three entries, over every status, with equal entries among
-# them and values of any text.
-ENTRIES = [
-    EntryResult(section, entry, Result(status, value))
-    for status, (section, entry, value) in product(
-        ("prune", "keep", "skip", "error"),
-        [
-            (SECTIONS[0], "foo>=1.0", "2.0"),
-            (SECTIONS[1], "foo>=1.0", "(duplicate)"),
-            (SECTIONS[0], "bar>=2.0", NOTES[1]),
-        ],
-    )
-]
+@pytest.mark.parametrize(
+    ("entry", "expected"),
+    [(PRUNE, "prune"), (KEEP, "keep"), (SKIP, "skip"), (ERROR, "error")],
+)
+def test_status(entry: EntryResult, expected: Status):
+    assert entry.status == expected
 
 
-def test_an_entry_has_the_status_of_its_result():
-    for status, section, note in product(("prune", "keep", "x"), SECTIONS, NOTES):
-        assert EntryResult(section, "foo>=1.0", Result(status, note)).status == status
+@pytest.mark.parametrize(
+    ("report", "expected"),
+    [
+        (AuditReport(()), []),
+        (AuditReport((KEEP, SKIP, ERROR)), []),
+        (
+            AuditReport((CONSTRAINT, KEEP, PRUNE, ERROR, COPY)),
+            [CONSTRAINT, PRUNE, COPY],
+        ),
+    ],
+)
+def test_prunable(report: AuditReport, expected: list[EntryResult]):
+    assert report.prunable() == expected
 
 
-def test_prunable_entries_are_those_to_prune_in_their_order():
-    for entries in sequences(ENTRIES, 3):
-        prunable = [entry for entry in entries if entry in ENTRIES[:3]]
-        assert AuditReport(tuple(entries)).prunable() == prunable
+@pytest.mark.parametrize(
+    ("report", "expected"),
+    [
+        (AuditReport(()), []),
+        (AuditReport((KEEP, SKIP, PRUNE)), []),
+        (AuditReport((ERROR, KEEP, PRUNE, ERROR)), [ERROR, ERROR]),
+    ],
+)
+def test_errors(report: AuditReport, expected: list[EntryResult]):
+    assert report.errors() == expected
 
 
-def test_errors_are_the_entries_that_could_not_be_evaluated_in_their_order():
-    for entries in sequences(ENTRIES, 3):
-        errors = [entry for entry in entries if entry in ENTRIES[-3:]]
-        assert AuditReport(tuple(entries)).errors() == errors
+@pytest.mark.parametrize(
+    ("report", "asked", "expected"),
+    [
+        (AuditReport((KEEP, PRUNE)), True, True),
+        (AuditReport((ERROR, PRUNE)), True, True),
+        (AuditReport((KEEP, PRUNE)), False, False),
+        (AuditReport((KEEP, SKIP, ERROR)), True, False),
+        (AuditReport(()), True, False),
+    ],
+)
+def test_is_to_fix(report: AuditReport, asked: bool, expected: bool):
+    assert report.is_to_fix(asked=asked) is expected
 
 
-def test_an_error_outranks_what_can_be_pruned_in_the_exit_code():
-    for entries, fixed in product(sequences(ENTRIES, 3), (False, True)):
-        expected = 0
-        if any(entry in ENTRIES[:3] for entry in entries) and not fixed:
-            expected = 1
-        if any(entry in ENTRIES[-3:] for entry in entries):
-            expected = 2
-        assert AuditReport(tuple(entries)).exit_code(fixed=fixed) == expected
+@pytest.mark.parametrize(
+    ("report", "fixed", "expected"),
+    [
+        # The exit codes that the README promises.
+        (AuditReport(()), False, 0),
+        (AuditReport((KEEP, SKIP)), False, 0),
+        (AuditReport((KEEP, PRUNE)), False, 1),
+        (AuditReport((KEEP, PRUNE)), True, 0),
+        # An incomplete audit outranks what was or can be pruned.
+        (AuditReport((ERROR, KEEP)), False, 2),
+        (AuditReport((PRUNE, ERROR)), False, 2),
+        (AuditReport((PRUNE, ERROR)), True, 2),
+    ],
+)
+def test_exit_code(report: AuditReport, fixed: bool, expected: int):
+    assert report.exit_code(fixed=fixed) == expected
 
 
-def test_prunable_entries_are_grouped_under_their_section():
-    for entries in sequences(ENTRIES, 3):
-        grouped = AuditReport(tuple(entries)).by_section()
-        assert all(grouped.values())
-        for section in SECTIONS:
-            assert grouped.get(section, []) == [
-                entry.entry
-                for entry in entries
-                if entry in ENTRIES[:3] and entry.section == section
-            ]
+@pytest.mark.parametrize(
+    ("report", "expected"),
+    [
+        (AuditReport((KEEP, SKIP, ERROR)), {}),
+        (
+            AuditReport((PRUNE, KEEP, COPY, CONSTRAINT, ERROR)),
+            {OVERRIDES: ["foo>=1.0", "foo>=1.0"], CONSTRAINTS: ["bar>=2.0"]},
+        ),
+        (AuditReport((KEEP, CONSTRAINT)), {CONSTRAINTS: ["bar>=2.0"]}),
+    ],
+)
+def test_by_section(report: AuditReport, expected: dict[str, list[str]]):
+    assert report.by_section() == expected
 
 
-def test_only_what_keeps_uv_lock_from_resolving_is_left_out_of_its_environment():
-    # uv takes both from the environment, also where they are off.
-    kept = {"PATH": "/bin", "UV_OFFLINE": "1", "UV_INDEX_URL": "https://index", "X": ""}
-    for frozen, locked in product((None, "", "0", "1", "true"), repeat=2):
-        given = {"UV_FROZEN": frozen, "UV_LOCKED": locked}
-        environment = kept | {k: v for k, v in given.items() if v is not None}
-        before = dict(environment)
-        assert lock_environment(environment) == kept
-        assert environment == before
+@pytest.mark.parametrize(
+    ("targets", "expected"),
+    [
+        (AuditTargets("", DEMO, None, {}, False, ()), False),
+        (AuditTargets("", DEMO, None, {}, False, ((OVERRIDES, ()),)), False),
+        (
+            AuditTargets(
+                "", DEMO, None, {}, False, ((OVERRIDES, ()), (CONSTRAINTS, ("a",)))
+            ),
+            True,
+        ),
+    ],
+)
+def test_has_entries(targets: AuditTargets, expected: bool):
+    assert targets.has_entries == expected
 
 
-def targets(text: str = "", lock_text: str | None = None) -> AuditTargets:
-    return AuditTargets(text=text, base_dir=Path("/"), lock_text=lock_text, sections=())
+@pytest.mark.parametrize(
+    ("environment", "expected"),
+    [
+        (
+            {"PATH": "/bin", "UV_FROZEN": "1", "UV_OFFLINE": "1", "UV_LOCKED": "1"},
+            {"PATH": "/bin", "UV_OFFLINE": "1"},
+        ),
+        ({"UV_FROZEN": "", "X": ""}, {"X": ""}),
+        ({"UV_LOCKED": "false"}, {}),
+        ({"UV_FROZEN_X": "1"}, {"UV_FROZEN_X": "1"}),
+        ({}, {}),
+    ],
+)
+def test_lock_environment(environment: dict[str, str], expected: dict[str, str]):
+    assert lock_environment(environment) == expected
 
 
-def test_a_project_has_entries_when_one_of_its_sections_does():
-    for held in sequences([(), ("foo>=1.0",), ("foo>=1.0", "bar")], 2):
-        sections = tuple(zip(SECTIONS, held, strict=False))
-        project = AuditTargets("", Path("/"), None, sections)
-        assert project.has_entries == (held not in ([], [()], [(), ()]))
+@pytest.mark.parametrize(
+    ("uv", "project_dir", "expected"),
+    [
+        (
+            "/bin/uv",
+            Path("/demo/a b"),
+            ["/bin/uv", "lock", "--project", "/demo/a b", "--no-progress"],
+        ),
+    ],
+)
+def test_lock_command(uv: str, project_dir: Path, expected: list[str]):
+    assert lock_command(uv, project_dir) == expected
 
 
-def test_a_project_needs_a_build_when_resolution_reads_a_dynamic_field():
-    read = ["dependencies", "optional-dependencies", "requires-python"]
-    for chosen in sequences([*read, "version", "readme"], 2):
-        text = tomlkit.dumps({"project": {"name": "demo", "dynamic": chosen}})
-        assert targets(text).needs_build == any(field in read for field in chosen)
-    assert not targets().needs_build
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [(0, True), (1, False), (2, False), (-9, False), (None, False)],
+)
+def test_is_locked(status: int | None, expected: bool):
+    assert is_locked(status) == expected
 
 
-def test_a_project_without_a_lockfile_has_an_empty_lock():
-    assert targets(lock_text=None).lock_doc == {}
-    for version, names in product((1, 2), sequences(["foo", "bar"], 2)):
-        lock = {"version": version, "package": [{"name": name} for name in names]}
-        assert targets(lock_text=tomlkit.dumps(lock)).lock_doc == lock
+@pytest.mark.parametrize(
+    ("pyproject", "expected"),
+    [
+        (Path("/demo/pyproject.toml"), Path("/demo/uv.lock")),
+        (Path("pyproject.toml"), Path("uv.lock")),
+        (Path("/demo/other.toml"), Path("/demo/uv.lock")),
+        (Path(), Path("uv.lock")),
+    ],
+)
+def test_lock_path_beside(pyproject: Path, expected: Path):
+    assert lock_path_beside(pyproject) == expected
 
 
-def test_the_sections_a_project_has_are_found_with_their_entries_in_order():
-    rows = [["idna>=3", "not a valid req"], ["idna>=3"], []]
-    # None is a section the project does not have.
-    for overrides, constraints in product([None, *rows], repeat=2):
-        held = dict(zip(SECTIONS, (overrides, constraints), strict=True))
-        uv = {section: value for section, value in held.items() if value is not None}
-        text = tomlkit.dumps({"tool": {"uv": {"package": True, **uv}}})
-        for lock_text in (None, "version = 1"):
-            assert find_targets(text, Path("/demo"), lock_text) == AuditTargets(
-                text=text,
-                base_dir=Path("/demo"),
-                lock_text=lock_text,
-                sections=tuple(
-                    (section, tuple(value)) for section, value in uv.items()
-                ),
-            )
-    for text in ("", "[project]\nname = 'demo'\n", "[tool.other]\nx = 1\n"):
-        assert find_targets(text, Path("/demo"), None).sections == ()
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [("pyproject.toml", ".pyproject.toml."), ("", "..")],
+)
+def test_temporary_prefix(name: str, expected: str):
+    assert temporary_prefix(name) == expected
 
 
-def test_an_upper_bound_holds_an_entry_unless_nothing_past_it_is_reachable():
-    beyond = [SpecifierSet(">=3")]
-    names = [[], ["requests"], ["requests", "botocore"]]
-    for resolved, failed, unavailable in product(
-        sequences([Version("2.0"), Version("1.10"), Version("1.9")], 3), names, names
-    ):
-        assert judge_upper_bound(resolved, [], failed, unavailable) is None
-        verdict = judge_upper_bound(resolved, beyond, failed, unavailable)
-        assert verdict is not None
-        # What could not be read is an error, whatever else is not known.
-        unknown = failed or unavailable
-        assert verdict.status == (
-            "error" if failed else "skip" if unavailable else "keep"
-        )
-        told = verdict.value.split(" (may")[0] if not unknown else verdict.value
-        if unknown:
-            assert told.endswith(f": {', '.join(unknown)})")
-        else:
-            ordered = [v for v in ("1.9", "1.10", "2.0") if Version(v) in resolved]
-            assert told == ", ".join(ordered)
+@pytest.mark.parametrize(
+    ("text", "lock_text", "expected"),
+    [
+        ("", None, AuditTargets("", DEMO, None, {}, False, ())),
+        (
+            "[project]\nname = 'demo'\n[tool.other]\nx = 1\n",
+            "version = 1\n",
+            AuditTargets(
+                "[project]\nname = 'demo'\n[tool.other]\nx = 1\n",
+                DEMO,
+                "version = 1\n",
+                {"version": 1},
+                False,
+                (),
+            ),
+        ),
+        # The sections come in one order, the entries in theirs.
+        (
+            (
+                "[tool.uv]\nconstraint-dependencies = ['b', 'a b']\n"
+                "override-dependencies = ['idna>=3']\n"
+            ),
+            None,
+            AuditTargets(
+                "[tool.uv]\nconstraint-dependencies = ['b', 'a b']\n"
+                "override-dependencies = ['idna>=3']\n",
+                DEMO,
+                None,
+                {},
+                False,
+                ((OVERRIDES, ("idna>=3",)), (CONSTRAINTS, ("b", "a b"))),
+            ),
+        ),
+        (
+            "[tool.uv]\noverride-dependencies = [{ x = 1 }, 3]\n",
+            None,
+            AuditTargets(
+                "[tool.uv]\noverride-dependencies = [{ x = 1 }, 3]\n",
+                DEMO,
+                None,
+                {},
+                False,
+                ((OVERRIDES, ("{ x = 1 }", "3")),),
+            ),
+        ),
+        (
+            "[tool.uv]\nconstraint-dependencies = []\n",
+            None,
+            AuditTargets(
+                "[tool.uv]\nconstraint-dependencies = []\n",
+                DEMO,
+                None,
+                {},
+                False,
+                ((CONSTRAINTS, ()),),
+            ),
+        ),
+        # uv can lock the first of these only by building it.
+        (
+            "[project]\ndynamic = ['dependencies']\n",
+            None,
+            AuditTargets(
+                "[project]\ndynamic = ['dependencies']\n", DEMO, None, {}, True, ()
+            ),
+        ),
+        (
+            "[project]\ndynamic = ['version']\n",
+            None,
+            AuditTargets(
+                "[project]\ndynamic = ['version']\n", DEMO, None, {}, False, ()
+            ),
+        ),
+        # `uv lock` is left to refuse a uv.lock that is no TOML.
+        ("", "[[", AuditTargets("", DEMO, "[[", {}, False, ())),
+    ],
+)
+def test_find_targets(text: str, lock_text: str | None, expected: AuditTargets):
+    assert find_targets(text, DEMO, lock_text) == expected
 
 
-def test_a_version_that_is_excluded_is_told_from_an_upper_bound():
-    excluded = [SpecifierSet("==3"), SpecifierSet("==3.*")]
-    for beyond in sequences([*excluded, SpecifierSet(">=4")], 3):
-        verdict = judge_upper_bound([Version("2.0")], beyond, [], [])
-        if not beyond:
-            assert verdict is None
-            continue
-        above = any(b not in excluded for b in beyond)
-        reason = "go past the upper bound" if above else "reach an excluded version"
-        assert verdict == Result("keep", f"2.0 (may {reason} later)")
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("a = { b = 1, b = 2 }\n", ValueError('Key "b" already exists.')),
+        (
+            "[tool.uv]\noverride-dependencies = 'idna>=3'\n",
+            ValueError("[tool.uv] override-dependencies is not a list"),
+        ),
+        (
+            "[tool.uv]\nconstraint-dependencies = { a = 1 }\n",
+            ValueError("[tool.uv] constraint-dependencies is not a list"),
+        ),
+    ],
+)
+def test_find_targets_refuses(text: str, expected: ValueError):
+    assert repr(find_targets(text, DEMO, None)) == repr(expected)

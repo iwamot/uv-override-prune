@@ -4,8 +4,7 @@ from functools import cache
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
-# The index does not serve the file, or not without credentials.
-_UNAVAILABLE = {401, 403, 404}
+from .fetch_logic import FETCH_TIMEOUT, is_unavailable
 
 
 @cache
@@ -15,9 +14,12 @@ def fetch_metadata(url: str) -> bytes | None:
     Raises OSError when the download fails for another reason.
     """
     try:
-        with urlopen(f"https://{url.removeprefix('https://')}", timeout=30) as res:
+        # With the scheme written here, no file and no other scheme is opened.
+        with urlopen(
+            f"https://{url.removeprefix('https://')}", timeout=FETCH_TIMEOUT
+        ) as res:
             return res.read()
     except HTTPError as e:
-        if e.code in _UNAVAILABLE:
+        if is_unavailable(e.code):
             return None
         raise

@@ -1,4 +1,4 @@
-"""High-level orchestration: audit() and apply_fix().
+"""High-level orchestration: load_targets(), evaluate_section(), apply_fix().
 
 Wires the pure functions of the `*_logic` modules to actual file I/O,
 the `uv lock` subprocess and the index for the CLI.
@@ -12,54 +12,33 @@ from collections.abc import Iterator, Mapping, Sequence
 from http.client import HTTPException
 from pathlib import Path
 
-import tomlkit
 from packaging.requirements import Requirement
-from packaging.utils import canonicalize_name
-from packaging.version import Version
 
-from .analyze_logic import (
-    Result,
-    classify,
-    duplicate_indexes,
-    find_resolved_versions,
-)
+from .analyze_logic import Result
 from .audit_logic import (
-    AuditReport,
+    LOCK_TIMEOUT,
     AuditTargets,
     EntryResult,
     find_targets,
-    judge_upper_bound,
+    is_locked,
+    lock_command,
     lock_environment,
-)
-from .bounds_logic import (
-    find_consumers,
-    ranges_beyond,
-    ranges_in_metadata,
-    settle_locally,
-    still_reachable,
+    lock_path_beside,
+    temporary_prefix,
 )
 from .fetch_service import fetch_metadata
+from .judge_logic import (
+    Open,
+    judge_requirement,
+    judge_scope,
+    next_url,
+    not_evaluated,
+    read_resolution,
+    with_metadata,
+)
+from .lock_logic import Table
 from .rewrite_logic import prepare_modified_text, remove_entries
-from .scope_logic import combine, depends, judge_unused, missing_extras, read_entry
-
-
-def _run_uv_lock(project_dir: Path) -> bool:
-    # The CLI refuses to start without uv; this check covers callers that
-    # reach `audit()` directly.
-    uv_bin = shutil.which("uv")
-    if uv_bin is None:
-        return False
-    try:
-        completed = subprocess.run(  # noqa: S603
-            [uv_bin, "lock", "--project", str(project_dir), "--no-progress"],
-            capture_output=True,
-            timeout=180,
-            check=False,
-            env=lock_environment(os.environ),
-        )
-    except (subprocess.TimeoutExpired, OSError):
-        return False
-    return completed.returncode == 0
+from .scope_logic import Scope, combine, read_entries
 
 
 def load_targets(pyproject_path: Path | str) -> AuditTargets:
@@ -67,121 +46,23 @@ def load_targets(pyproject_path: Path | str) -> AuditTargets:
 
     Cheap: parses TOML but does not invoke `uv lock`. Use this when you
     need to know up front how many entries an audit will process.
+
+    Raises ValueError when the file is malformed.
     """
     path = Path(pyproject_path).resolve()
     # uv takes a BOM at the start, which is no TOML.
     text = path.read_text(encoding="utf-8-sig")
-    lock_path = path.parent / "uv.lock"
-    lock_text = lock_path.read_text(encoding="utf-8") if lock_path.is_file() else None
-    return find_targets(text, path.parent, lock_text)
+    targets = find_targets(text, path.parent, _read_if_file(lock_path_beside(path)))
+    if isinstance(targets, ValueError):
+        raise targets
+    return targets
 
 
-def evaluate_entry(
-    targets: AuditTargets,
-    section_key: str,
-    entry: str,
-) -> Result:
-    """Evaluate one override/constraint entry against `uv lock`.
-
-    Returns a Result with one of the four statuses (prune/keep/skip/error).
-    Each call spawns its own tempdir and `uv lock` invocation, so callers
-    can interleave evaluation with progress output.
-
-    The project's `uv.lock` is copied into the tempdir when it exists:
-    `uv lock` keeps the versions already locked wherever it can, so the
-    verdict matches what `uv lock` does after `--fix` in the real project
-    rather than a from-scratch resolution that upgrades everything.
-    """
-    asked = read_entry(entry, needs_build=targets.needs_build)
-    if isinstance(asked, Result):
-        return asked
-
-    modified_text = prepare_modified_text(
-        targets.text,
-        section_key,
-        entry,
-        targets.base_dir,
-    )
-
-    try:
-        # A copy that cannot be removed says nothing about the entry.
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            tmp_path = Path(tmp)
-            copied, locked = tmp_path / "pyproject.toml", tmp_path / "uv.lock"
-            copied.write_text(modified_text, encoding="utf-8")
-            if targets.lock_text is not None:
-                locked.write_text(targets.lock_text, encoding="utf-8")
-            if not _run_uv_lock(tmp_path):
-                return Result(status="error", value="lock failed")
-            lock_doc = tomlkit.parse(locked.read_text(encoding="utf-8"))
-    except OSError as e:
-        return Result(status="error", value=f"(temporary copy failed: {e.strerror})")
-
-    if isinstance(asked, Requirement):
-        return _judge_locked(targets, asked, lock_doc)
-    unused = judge_unused(asked, lock_doc, targets.lock_doc)
-    if unused is not None:
-        return unused
-    return combine(
-        [
-            (
-                req.name,
-                _judge_locked(targets, req, lock_doc)
-                if depends(asked, lock_doc, req.name)
-                else Result("keep", f"(added to {asked.package})"),
-            )
-            for req in asked.requirements
-        ]
-    )
-
-
-def _judge_locked(
-    targets: AuditTargets, req: Requirement, lock_doc: Mapping[str, object]
-) -> Result:
-    """Judge `req` by `lock_doc`, the resolution without it."""
-    resolved = find_resolved_versions(lock_doc, req.name)
-    installed = find_resolved_versions(targets.lock_doc, req.name)
-    result = classify(req, resolved, installed, missing_extras(req, lock_doc))
-    if result.status == "prune" and resolved:
-        return _check_upper_bound(req, resolved, lock_doc) or result
-    return result
-
-
-def _check_upper_bound(
-    req: Requirement,
-    resolved: Sequence[Version],
-    lock_doc: Mapping[str, object],
-) -> Result | None:
-    """Why `req` cannot be pruned for what it rules out; None when it can.
-
-    `lock_doc` is the resolution without the entry. What is
-    ruled out above it must be out of a range that some package in it declares. uv.lock has
-    those ranges only for local packages, so the rest are read from the
-    index, and only when the local ones don't settle it.
-    """
-    beyond = ranges_beyond(req.specifier, resolved)
-    consumers = find_consumers(lock_doc, req.name) if beyond else []
-    beyond, unread = settle_locally(beyond, consumers)
-
-    unavailable: list[str] = []
-    failed: list[str] = []
-    for consumer in unread:
-        if not beyond:
-            break
-        url = consumer.metadata_url
-        try:
-            data = None if url is None else fetch_metadata(url)
-        except (OSError, HTTPException):
-            failed.append(consumer.name)
-            continue
-        target = canonicalize_name(req.name)
-        ranges = None if data is None else ranges_in_metadata(data, target)
-        if ranges is None:
-            unavailable.append(consumer.name)
-            continue
-        beyond = still_reachable(ranges, beyond)
-
-    return judge_upper_bound(resolved, beyond, failed, unavailable)
+def _read_if_file(path: Path) -> str | None:
+    """The text of a file, None when there is none."""
+    if not path.is_file():
+        return None
+    return path.read_text(encoding="utf-8")
 
 
 def evaluate_section(
@@ -191,40 +72,108 @@ def evaluate_section(
 ) -> Iterator[EntryResult]:
     """Evaluate the entries of one section, yielding each with its result.
 
-    Entries that restate an earlier entry in the same section are
-    prunable as "(duplicate)" without running `uv lock`; see
-    `duplicate_indexes`.
+    Each entry that a lock can judge spawns its own tempdir and `uv lock`
+    invocation, so callers can interleave evaluation with progress output.
     """
-    duplicates = duplicate_indexes(items)
-    for i, raw in enumerate(items):
-        if i in duplicates:
-            result = Result(status="prune", value="(duplicate)")
-        else:
-            result = evaluate_entry(targets, section_key, raw)
+    asked = read_entries(items, needs_build=targets.needs_build)
+    for raw, each in zip(items, asked, strict=True):
+        result = (
+            each
+            if isinstance(each, Result)
+            else _evaluate(targets, section_key, raw, each)
+        )
         yield EntryResult(section=section_key, entry=raw, result=result)
 
 
-def audit(pyproject_path: Path | str) -> AuditReport:
-    """Audit a pyproject.toml for redundant override/constraint entries.
+def _evaluate(
+    targets: AuditTargets, section_key: str, entry: str, asked: Requirement | Scope
+) -> Result:
+    """Evaluate one override/constraint entry against `uv lock`."""
+    text = prepare_modified_text(targets.text, section_key, entry, targets.base_dir)
+    if isinstance(text, ValueError):
+        return not_evaluated(text)
+    try:
+        locked = _lock_copy(text, targets.lock_text)
+    except (OSError, UnicodeDecodeError) as e:
+        return not_evaluated(e)
+    lock_doc = read_resolution(locked)
+    if isinstance(lock_doc, Result):
+        return lock_doc
+    return _judge(asked, lock_doc, targets.installed)
 
-    Iterates over the entries in `[tool.uv].override-dependencies` and
-    `constraint-dependencies`, running `uv lock` once per entry to check
-    whether the natural resolution still satisfies it and can't go past
-    its upper bound later.
+
+def _lock_copy(text: str, lock_text: str | None) -> str | None:
+    """What `uv lock` makes of a pyproject.toml's text; None when it fails.
+
+    The project's `uv.lock` is copied beside it when it exists:
+    `uv lock` keeps the versions already locked wherever it can, so the
+    verdict matches what `uv lock` does after `--fix` in the real project
+    rather than a from-scratch resolution that upgrades everything.
     """
-    targets = load_targets(pyproject_path)
-    return AuditReport(
-        entries=tuple(
-            entry
-            for section, items in targets.sections
-            for entry in evaluate_section(targets, section, items)
+    # A copy that cannot be removed says nothing about the entry.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        project_dir = Path(tmp)
+        pyproject = project_dir / "pyproject.toml"
+        lock_path = lock_path_beside(pyproject)
+        pyproject.write_text(text, encoding="utf-8")
+        if lock_text is not None:
+            lock_path.write_text(lock_text, encoding="utf-8")
+        if not is_locked(_run_uv_lock(project_dir)):
+            return None
+        return lock_path.read_text(encoding="utf-8")
+
+
+def _run_uv_lock(project_dir: Path) -> int | None:
+    """The exit status of `uv lock` in a directory.
+
+    None when there is no uv, or it cannot be run or takes too long.
+    """
+    uv_bin = shutil.which("uv")
+    if uv_bin is None:
+        return None
+    try:
+        completed = subprocess.run(  # noqa: S603
+            lock_command(uv_bin, project_dir),
+            capture_output=True,
+            timeout=LOCK_TIMEOUT,
+            check=False,
+            env=lock_environment(os.environ),
         )
-    )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    return completed.returncode
+
+
+def _judge(asked: Requirement | Scope, lock_doc: Table, installed: Table) -> Result:
+    """Judge an entry by `lock_doc`, the resolution without it."""
+    if isinstance(asked, Requirement):
+        return _settle(judge_requirement(asked, lock_doc, installed))
+    judged = judge_scope(asked, lock_doc, installed)
+    if isinstance(judged, Result):
+        return judged
+    return combine([(name, _settle(each)) for name, each in judged])
+
+
+def _settle(judged: Result | Open) -> Result:
+    """Download metadata for as long as the verdict waits for some."""
+    while isinstance(judged, Open):
+        judged = with_metadata(judged, _download(next_url(judged)))
+    return judged
+
+
+def _download(url: str | None) -> bytes | Exception | None:
+    """The metadata at a URL, None when it is not served, or what failed."""
+    if url is None:
+        return None
+    try:
+        return fetch_metadata(url)
+    except (OSError, HTTPException, ValueError) as e:
+        return e
 
 
 def apply_fix(
     pyproject_path: Path | str,
-    by_section: dict[str, list[str]],
+    by_section: Mapping[str, Sequence[str]],
 ) -> None:
     """Remove the given entries from pyproject.toml in place.
 
@@ -234,16 +183,19 @@ def apply_fix(
     The new text is written beside the file and then put in its place, so
     a write that stops partway, as on a full disk, leaves the file as it
     was.
+
+    Raises ValueError when the file no longer has the entries.
     """
     path = Path(pyproject_path).resolve()
     text = remove_entries(path.read_bytes().decode(), by_section)
-    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    os.close(fd)
-    written = Path(name)
-    try:
+    if isinstance(text, ValueError):
+        raise text
+    # Once the new file is in its place, an empty directory that cannot be
+    # removed is no failure of the fix.
+    with tempfile.TemporaryDirectory(
+        dir=path.parent, prefix=temporary_prefix(path.name), ignore_cleanup_errors=True
+    ) as tmp:
+        written = Path(tmp) / path.name
         written.write_bytes(text.encode())
         shutil.copymode(path, written)
         written.replace(path)
-    except BaseException:
-        written.unlink(missing_ok=True)
-        raise

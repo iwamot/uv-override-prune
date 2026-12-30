@@ -1,18 +1,21 @@
 """What an audit is given and what it reports, without any I/O."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
-from functools import cached_property
 from pathlib import Path
 
-import tomlkit
-from packaging.specifiers import SpecifierSet
-from packaging.version import Version
-
-from .analyze_logic import Result, join_versions
-from .rewrite_logic import dynamic_build_fields, entry_text, get_uv_array
+from .analyze_logic import Result, Status
+from .lock_logic import Table, read_lock
+from .parse_logic import read_toml
+from .rewrite_logic import dynamic_build_fields, entry_text, find_uv_array
 
 FIELDS = ("override-dependencies", "constraint-dependencies")
+
+# The exit code of an audit that is incomplete.
+INCOMPLETE = 2
+
+# In seconds.
+LOCK_TIMEOUT = 180
 
 
 @dataclass(frozen=True)
@@ -24,7 +27,7 @@ class EntryResult:
     result: Result
 
     @property
-    def status(self) -> str:
+    def status(self) -> Status:
         return self.result.status
 
 
@@ -46,6 +49,10 @@ class AuditReport:
         """Entries that could not be evaluated (status == 'error')."""
         return [e for e in self.entries if e.status == "error"]
 
+    def is_to_fix(self, *, asked: bool) -> bool:
+        """Whether pyproject.toml is to be changed: when asked, for something."""
+        return asked and bool(self.prunable())
+
     def exit_code(self, *, fixed: bool) -> int:
         """Process exit code for this report.
 
@@ -54,7 +61,7 @@ class AuditReport:
         checks must not pass CI.
         """
         if self.errors():
-            return 2
+            return INCOMPLETE
         if self.prunable() and not fixed:
             return 1
         return 0
@@ -73,32 +80,22 @@ class AuditTargets:
 
     Holds the original TOML text, its directory (for resolving relative
     paths in the modified copy), the project's `uv.lock` text (None when
-    the project has no lockfile), and the override/constraint entries
+    the project has no lockfile) and what it locks, whether uv can lock the
+    project only by building it, and the override/constraint entries
     grouped by section in declaration order.
     """
 
     text: str
     base_dir: Path
     lock_text: str | None
+    installed: Table
+    needs_build: bool
     sections: tuple[tuple[str, tuple[str, ...]], ...]
 
     @property
     def has_entries(self) -> bool:
         """Whether there is anything to evaluate."""
         return any(items for _, items in self.sections)
-
-    @cached_property
-    def needs_build(self) -> bool:
-        """Whether uv can lock the project only by building it.
-
-        The same for every entry, so the TOML is parsed once per audit.
-        """
-        return bool(dynamic_build_fields(tomlkit.parse(self.text)))
-
-    @cached_property
-    def lock_doc(self) -> Mapping[str, object]:
-        """The project's parsed `uv.lock`; empty without a lockfile."""
-        return tomlkit.parse(self.lock_text or "")
 
 
 def lock_environment(environment: Mapping[str, str]) -> dict[str, str]:
@@ -115,46 +112,53 @@ def lock_environment(environment: Mapping[str, str]) -> dict[str, str]:
     }
 
 
-def find_targets(text: str, base_dir: Path, lock_text: str | None) -> AuditTargets:
-    """Collect the override/constraint entries of a pyproject.toml's text."""
-    doc = tomlkit.parse(text)
+def lock_command(uv: str, project_dir: Path) -> list[str]:
+    """The command that has `uv` lock the project in a directory."""
+    return [uv, "lock", "--project", str(project_dir), "--no-progress"]
+
+
+def is_locked(status: int | None) -> bool:
+    """Whether `uv lock` locked, by its exit status; None when it has none."""
+    return status == 0
+
+
+def lock_path_beside(pyproject: Path) -> Path:
+    """Where the uv.lock of a pyproject.toml is."""
+    return pyproject.parent / "uv.lock"
+
+
+def temporary_prefix(name: str) -> str:
+    """What the directory that a file is written anew in starts its name with.
+
+    It is hidden, and tells which file it is for.
+    """
+    return f".{name}."
+
+
+def find_targets(
+    text: str, base_dir: Path, lock_text: str | None
+) -> AuditTargets | ValueError:
+    """Collect the override/constraint entries of a pyproject.toml's text.
+
+    Why it cannot be read when it is no TOML, or has no list where the
+    entries belong.
+    """
+    doc = read_toml(text)
+    if isinstance(doc, ValueError):
+        return doc
     sections: list[tuple[str, tuple[str, ...]]] = []
     for section in FIELDS:
-        try:
-            arr = get_uv_array(doc, section)
-        except (KeyError, TypeError):
-            continue
-        sections.append((section, tuple(entry_text(e) for e in arr)))
+        arr = find_uv_array(doc, section)
+        if isinstance(arr, ValueError):
+            return arr
+        if arr is not None:
+            sections.append((section, tuple(entry_text(e) for e in arr)))
 
     return AuditTargets(
         text=text,
         base_dir=base_dir,
         lock_text=lock_text,
+        installed=read_lock(lock_text),
+        needs_build=bool(dynamic_build_fields(doc)),
         sections=tuple(sections),
     )
-
-
-def judge_upper_bound(
-    resolved: Sequence[Version],
-    beyond: Sequence[SpecifierSet],
-    failed: Sequence[str],
-    unavailable: Sequence[str],
-) -> Result | None:
-    """Why an entry cannot be pruned for what it rules out; None when it can.
-
-    `beyond` is what is past the bound and still reachable without the entry.
-    `failed` and `unavailable` name the packages whose ranges are not known,
-    and might rule it out: those whose metadata could not be downloaded, and
-    those that have none on the index or none that can be read.
-    """
-    if not beyond:
-        return None
-    if failed:
-        return Result("error", f"(metadata fetch failed: {', '.join(failed)})")
-    if unavailable:
-        return Result("skip", f"(no metadata: {', '.join(unavailable)})")
-    versions = join_versions(resolved)
-    # Only a version that `!=` excludes gives a range of that one version.
-    if all(s.operator == "==" for b in beyond for s in b):
-        return Result("keep", f"{versions} (may reach an excluded version later)")
-    return Result("keep", f"{versions} (may go past the upper bound later)")

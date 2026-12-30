@@ -4,27 +4,32 @@ These functions operate on in-memory data structures (Requirement, Version,
 parsed TOML documents) and have no dependency on file I/O or subprocesses.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import cast
+from typing import Literal
 
-from packaging.requirements import InvalidRequirement, Requirement
+from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import Version
+
+from .lock_logic import Table, tables, text
+from .parse_logic import read_requirement, read_version
+
+type Status = Literal["prune", "keep", "skip", "error"]
 
 
 @dataclass(frozen=True)
 class Result:
     """The classification verdict for a single override/constraint entry."""
 
-    status: str  # "prune" | "keep" | "skip" | "error"
+    status: Status
     value: str  # resolved version, "(unused)", "(scoped)", or error tag
 
 
 def is_scoped(entry: str) -> bool:
     """True if `entry` is a scoped override table rather than a requirement.
 
-    `load_targets` keeps a table entry as its inline-table text, and a
+    `find_targets` keeps a table entry as its inline-table text, and a
     PEP 508 requirement cannot start with `{`.
     """
     return entry.startswith("{")
@@ -39,16 +44,11 @@ def is_supported(req: Requirement) -> bool:
     return bool(ops) and ops <= {">=", ">", "<=", "<", "==", "~=", "!="}
 
 
-def judge_unlocked(entry: str, *, needs_build: bool) -> Result | None:
-    """The verdict of an entry that no lock could judge; None for the others.
+def judge_unlocked(req: Requirement, *, needs_build: bool) -> Result | None:
+    """The verdict of a requirement that no lock could judge; None for others.
 
     `needs_build` tells that uv can lock the project only by building it.
-    A scoped override is judged by each requirement in it.
     """
-    try:
-        req = Requirement(entry)
-    except InvalidRequirement:
-        return Result(status="error", value="parse error")
     if not is_supported(req):
         return Result(status="skip", value="(unsupported-specifier)")
     if req.marker is not None:
@@ -65,10 +65,7 @@ def is_same_requirement(raw: str, req: Requirement) -> bool:
     so `Click >= 8.0.0` matches `click>=8.0`. Unparsable text matches
     nothing.
     """
-    try:
-        return Requirement(raw) == req
-    except InvalidRequirement:
-        return False
+    return read_requirement(raw) == req
 
 
 def duplicate_indexes(entries: Sequence[str]) -> frozenset[int]:
@@ -82,9 +79,8 @@ def duplicate_indexes(entries: Sequence[str]) -> frozenset[int]:
     seen: set[Requirement] = set()
     out: set[int] = set()
     for i, raw in enumerate(entries):
-        try:
-            req = Requirement(raw)
-        except InvalidRequirement:
+        req = read_requirement(raw)
+        if req is None:
             continue
         if req in seen:
             out.add(i)
@@ -140,28 +136,21 @@ def join_versions(versions: Sequence[Version]) -> str:
     return ", ".join(str(v) for v in sorted(set(versions)))
 
 
-def find_resolved_versions(
-    lock_doc: Mapping[str, object],
-    pkg: str,
-) -> list[Version] | None:
+def find_resolved_versions(lock_doc: Table, pkg: str) -> list[Version] | None:
     """Find every resolved version of `pkg` in a parsed uv.lock document.
 
     A package appears once per fork it was resolved differently in, so
     the list has one entry per `[[package]]` table with that name, in
-    lock order. `lock_doc` may be a plain dict or a tomlkit TOMLDocument;
-    only the Mapping protocol is used. Package names are normalised per
-    PEP 503.
+    lock order. Package names are normalised per PEP 503.
 
     None when one of them has no version recorded, as for a workspace
     member that declares its version dynamic: only a build tells it.
     """
     target = canonicalize_name(pkg)
-    packages = cast(list[Mapping[str, object]], lock_doc.get("package", []))
     found = [
-        entry
-        for entry in packages
-        if canonicalize_name(str(entry.get("name", ""))) == target
+        read_version(entry.get("version"))
+        for entry in tables(lock_doc, "package")
+        if canonicalize_name(text(entry, "name")) == target
     ]
-    if any("version" not in entry for entry in found):
-        return None
-    return [Version(str(entry["version"])) for entry in found]
+    known = [version for version in found if version is not None]
+    return known if len(known) == len(found) else None
