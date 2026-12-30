@@ -66,3 +66,27 @@ def test_the_command_prunes_what_is_not_needed_and_tells_of_the_rest(
     assert Path(lock).read_bytes() == locked
     # Nothing that the new text was written to is left beside it.
     assert [*pytester.path.glob("*pyproject*")] == [path]
+
+
+# Stands for a disk that fills up: no file can grow past the first bytes.
+FIX_WITH_NO_SPACE = """
+import resource, sys
+from uv_override_prune.audit_service import apply_fix
+resource.setrlimit(resource.RLIMIT_FSIZE, (100, 100))
+try:
+    apply_fix(sys.argv[1], {"override-dependencies": ["sniffio>=1"]})
+except OSError as error:
+    sys.exit(error.strerror)
+"""
+
+
+def test_a_fix_that_cannot_be_written_leaves_pyproject_whole(
+    pytester: pytest.Pytester,
+):
+    path = pytester.path / "pyproject.toml"
+    path.write_text(PYPROJECT)
+    failed = pytester.run(sys.executable, "-B", "-c", FIX_WITH_NO_SPACE, path)
+    assert failed.errlines == ["File too large"]
+    assert path.read_text() == PYPROJECT
+    # Nothing that the new text was written to is left beside it.
+    assert [*pytester.path.glob("*pyproject*")] == [path]
