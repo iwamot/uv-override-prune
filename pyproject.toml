@@ -102,6 +102,7 @@ extend-select = [
 ]
 ignore = [
     "S101",  # Allow assert in tests (pytest standard practice)
+    "S603",  # It flags every subprocess call, and uv is run without a shell
 ]
 
 [tool.ty.src]
