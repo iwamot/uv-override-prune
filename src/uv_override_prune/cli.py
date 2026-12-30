@@ -11,23 +11,49 @@ import io
 import shutil
 import sys
 from pathlib import Path
-
-from tomlkit.exceptions import ParseError
+from typing import TextIO
 
 from . import __version__
-from .audit_logic import AuditReport, EntryResult
+from .audit_logic import INCOMPLETE, AuditReport, AuditTargets, EntryResult
 from .audit_service import apply_fix, evaluate_section, load_targets
-from .cli_logic import closing_lines, counted, entry_line
+from .cli_logic import (
+    MISSING_UV_LINE,
+    closing_lines,
+    entry_line,
+    failure_line,
+    is_missing_uv,
+    missing_file_line,
+    opening_notes,
+    section_line,
+    shown_path,
+    unpruned_line,
+    unreadable_line,
+)
 
 
 def main() -> int:
-    # Each evaluation takes seconds, so per-entry progress must reach the
-    # terminal as soon as it is printed even when stdout is piped.
-    if isinstance(sys.stdout, io.TextIOWrapper):
-        sys.stdout.reconfigure(line_buffering=True)
-    if isinstance(sys.stderr, io.TextIOWrapper):
-        sys.stderr.reconfigure(line_buffering=True)
+    _flush_each_line(sys.stdout)
+    _flush_each_line(sys.stderr)
+    args = _parser().parse_args()
+    try:
+        return _run(shown_path(args.pyproject), fix=args.fix)
+    except (OSError, UnicodeEncodeError) as e:
+        print(failure_line(e), file=sys.stderr)
+        # Python ends with another code when what stdout could not take fails
+        # once more at the end.
+        with contextlib.suppress(OSError):
+            sys.stdout.close()
+        return INCOMPLETE
 
+
+def _flush_each_line(stream: TextIO) -> None:
+    """Have each line reach the terminal as soon as it is printed, also when
+    the output is piped: each evaluation takes seconds."""
+    if isinstance(stream, io.TextIOWrapper):
+        stream.reconfigure(line_buffering=True)
+
+
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Detect prunable override-dependencies / "
@@ -52,59 +78,63 @@ def main() -> int:
         action="version",
         version=f"%(prog)s {__version__}",
     )
-    args = parser.parse_args()
+    return parser
 
-    display_path = "./pyproject.toml" if args.pyproject is None else str(args.pyproject)
-    pyproject_path = Path(display_path)
 
+def _run(shown: str, *, fix: bool) -> int:
+    """Audit the pyproject.toml at a path, and give the exit code."""
+    path = Path(shown)
+    targets = _load(path, shown)
+    if targets is None:
+        return INCOMPLETE
+    for line in opening_notes(targets):
+        print(line, file=sys.stderr)
+
+    report = _evaluate(targets)
+    fixing = report.is_to_fix(asked=fix)
+    if fixing and not _prune(path, shown, report):
+        return INCOMPLETE
+    for line in closing_lines(report, fixed=fixing, path=shown):
+        print(line)
+    return report.exit_code(fixed=fixing)
+
+
+def _load(path: Path, shown: str) -> AuditTargets | None:
+    """Read what to audit, or print why there can be no audit."""
+    if not path.exists():
+        print(missing_file_line(shown), file=sys.stderr)
+        return None
     try:
-        if not pyproject_path.exists():
-            print(f"File not found: {display_path}", file=sys.stderr)
-            return 2
+        targets = load_targets(path)
+    except (OSError, ValueError) as e:
+        print(unreadable_line(e), file=sys.stderr)
+        return None
+    if is_missing_uv(targets, shutil.which("uv")):
+        print(MISSING_UV_LINE, file=sys.stderr)
+        return None
+    return targets
 
-        try:
-            targets = load_targets(pyproject_path)
-        except ParseError as e:
-            print(f"error: malformed pyproject.toml: {e}", file=sys.stderr)
-            return 2
-        except (OSError, UnicodeDecodeError) as e:
-            print(f"error: cannot read pyproject.toml or uv.lock: {e}", file=sys.stderr)
-            return 2
-        if targets.has_entries and shutil.which("uv") is None:
-            print("error: uv not found on PATH", file=sys.stderr)
-            return 2
-        if targets.has_entries and targets.lock_text is None:
-            print(
-                "note: uv.lock not found; evaluating against a fresh resolution",
-                file=sys.stderr,
-            )
 
-        entries: list[EntryResult] = []
-        for section, items in targets.sections:
-            print(f"=== {section} ({counted(items)}) ===")
-            for entry in evaluate_section(targets, section, items):
-                entries.append(entry)
-                print(entry_line(entry.entry, entry.result, items))
-            print()
+def _evaluate(targets: AuditTargets) -> AuditReport:
+    """Evaluate every entry, printing each verdict as it is known."""
+    entries: list[EntryResult] = []
+    for section, items in targets.sections:
+        print(section_line(section, items))
+        for entry in evaluate_section(targets, section, items):
+            entries.append(entry)
+            print(entry_line(entry.entry, entry.result, items))
+        print()
+    return AuditReport(entries=tuple(entries))
 
-        report = AuditReport(entries=tuple(entries))
-        fixing = args.fix and bool(report.prunable())
-        if fixing:
-            try:
-                apply_fix(pyproject_path, report.by_section())
-            except OSError as e:
-                print(f"error: cannot prune {display_path}: {e}", file=sys.stderr)
-                return 2
-        for line in closing_lines(report, fixed=fixing, path=display_path):
-            print(line)
-        return report.exit_code(fixed=fixing)
-    except OSError as e:
-        print(f"error: {e}", file=sys.stderr)
-        # Python ends with another code when what stdout could not take fails
-        # once more at the end.
-        with contextlib.suppress(OSError):
-            sys.stdout.close()
-        return 2
+
+def _prune(path: Path, shown: str, report: AuditReport) -> bool:
+    """Remove what is to prune, or print why that failed; whether it is gone."""
+    try:
+        apply_fix(path, report.by_section())
+    except (OSError, ValueError) as e:
+        print(unpruned_line(shown, e), file=sys.stderr)
+        return False
+    return True
 
 
 if __name__ == "__main__":

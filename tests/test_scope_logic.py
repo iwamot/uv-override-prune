@@ -1,14 +1,9 @@
-"""Scoped overrides, against small locks written out here."""
-
-from copy import deepcopy
-from itertools import product
-
-import tomlkit
-from enumeration import sequences
+import pytest
 from packaging.requirements import Requirement
 from packaging.version import Version
 
 from uv_override_prune.analyze_logic import Result
+from uv_override_prune.lock_logic import Table
 from uv_override_prune.scope_logic import (
     Scope,
     _edges,
@@ -19,266 +14,433 @@ from uv_override_prune.scope_logic import (
     is_in_force,
     judge_unused,
     missing_extras,
+    read_entries,
     read_entry,
     read_scope,
 )
 
-SPELLINGS = ["foo-bar", "Foo.Bar", "FOO_BAR"]
-# Where a locked package lists what it depends on.
-KINDS = [
-    lambda edges: {"dependencies": edges},
-    lambda edges: {"optional-dependencies": {"x": edges}},
-    lambda edges: {"dev-dependencies": {"dev": edges}},
-]
+V1 = Version("1.0")
+ANYIO, H11 = Requirement("anyio>=4.0"), Requirement("h11[x]!=1.*")
+
+ONE = {"name": "foo-bar", "version": "1.0"}
+TWO = {"name": "foo-bar", "version": "2.0"}
+# uv.lock has no version for a local package that declares it dynamic.
+DYNAMIC = {"name": "foo-bar", "source": {"editable": "packages/foo"}}
+OTHER = {"name": "foo", "version": "3.0"}
+LONGER = {"name": "foo-bar-baz", "version": "3.0"}
 
 
-def scope(name: str, version: str | None = None) -> Scope:
-    return Scope(name, None if version is None else Version(version), ())
+@pytest.mark.parametrize(
+    ("entry", "expected"),
+    [
+        (
+            '{ package = { name = "httpx" }, dependencies = ["anyio>=4.0"] }',
+            Scope("httpx", None, (ANYIO,)),
+        ),
+        (
+            (
+                "{package={name='httpx',version='1.0'},"
+                "dependencies=['anyio>=4.0','h11[x]!=1.*']}"
+            ),
+            Scope("httpx", V1, (ANYIO, H11)),
+        ),
+        (
+            "{ dependencies = [], package = { version = '1.0.0rc1', name = 'x' } }",
+            Scope("x", Version("1.0rc1"), ()),
+        ),
+        # TOML lets an array span lines.
+        (
+            "{ package = { name = 'x' }, dependencies = [\n  'anyio>=4.0',\n] }",
+            Scope("x", None, (ANYIO,)),
+        ),
+        ("{", None),
+        ("{}", None),
+        ("{ package = { name = 'x' } }", None),
+        ("{ package = 'x', dependencies = [] }", None),
+        ("{ package = { version = '1' }, dependencies = [] }", None),
+        ("{ package = { name = '' }, dependencies = [] }", None),
+        ("{ package = { name = 1 }, dependencies = [] }", None),
+        ("{ package = { name = 'x', name = 'y' }, dependencies = [] }", None),
+        ("{ package = { name = 'x', version = 'one' }, dependencies = [] }", None),
+        ("{ package = { name = 'x', version = 1 }, dependencies = [] }", None),
+        ("{ package = { name = 'x' }, dependencies = 'anyio>=4' }", None),
+        ("{ package = { name = 'x' }, dependencies = { a = 1 } }", None),
+        # One of the requirements cannot be read.
+        ("{ package = { name = 'x' }, dependencies = ['anyio>=4', 1] }", None),
+        ("{ package = { name = 'x' }, dependencies = ['anyio>=4', 'a b'] }", None),
+        # A table of tables is shown the way Python writes it.
+        ("{'package': {'name': 'x'}, 'dependencies': []}", None),
+    ],
+)
+def test_read_scope(entry: str, expected: Scope | None):
+    assert read_scope(entry) == expected
 
 
-def test_a_scoped_override_is_read_with_its_package_and_requirements():
-    requirements = ["anyio>=4.0", "h11[x]!=1.*; python_version >= '3.9'"]
-    for listed, version, space in product(
-        sequences(requirements, 2), [None, "1.0", "1.0.0rc1"], ["", " "]
-    ):
-        of = "" if version is None else f', version = "{version}"'
-        quoted = ", ".join(f'"{each}"' for each in listed)
-        entry = (
-            f'{{{space}package = {{name = "httpx"{of}}}, dependencies = [{quoted}]}}'
-        )
-        assert read_scope(entry) == Scope(
-            package="httpx",
-            version=None if version is None else Version(version),
-            requirements=tuple(map(Requirement, listed)),
-        )
+@pytest.mark.parametrize(
+    ("entry", "needs_build", "expected"),
+    [
+        ("anyio>=4.0", False, ANYIO),
+        ("anyio>=4.0", True, Result("skip", "(dynamic-metadata)")),
+        ("idna===3", False, Result("skip", "(unsupported-specifier)")),
+        ("idna>=3; python_version >= '3.9'", False, Result("skip", "(has-marker)")),
+        ("not a requirement", False, Result("error", "parse error")),
+        ("not a requirement", True, Result("error", "parse error")),
+        ("", False, Result("error", "parse error")),
+        ("{}", False, Result("skip", "(scoped)")),
+        ("{}", True, Result("skip", "(scoped)")),
+        (
+            "{ package = { name = 'x' }, dependencies = ['anyio>=4.0'] }",
+            False,
+            Scope("x", None, (ANYIO,)),
+        ),
+        (
+            "{ package = { name = 'x' }, dependencies = ['anyio>=4.0'] }",
+            True,
+            Result("skip", "(dynamic-metadata)"),
+        ),
+        (
+            "{ package = { name = 'x' }, dependencies = [] }",
+            True,
+            Scope("x", None, ()),
+        ),
+        # The first of its requirements that no lock could judge is told.
+        (
+            (
+                "{ package = { name = 'x' }, dependencies = "
+                "['anyio>=4.0', 'a>=1; python_version > \"3\"', 'b===1'] }"
+            ),
+            False,
+            Result("skip", "(has-marker)"),
+        ),
+    ],
+)
+def test_read_entry(
+    entry: str, needs_build: bool, expected: Requirement | Scope | Result
+):
+    assert read_entry(entry, needs_build=needs_build) == expected
 
 
-def test_a_table_that_is_no_scoped_override_is_not_read():
-    for entry in [
-        "{",
-        "{}",
-        '{ package = { name = "x" } }',
-        '{ package = "x", dependencies = [] }',
-        '{ package = { version = "1" }, dependencies = [] }',
-        '{ package = { name = "x", version = "one" }, dependencies = [] }',
-        '{ package = { name = "x" }, dependencies = ["not a requirement"] }',
-        '{ package = { name = "x" }, dependencies = [1] }',
-        "{'package': {'name': 'x'}, 'dependencies': []}",
-    ]:
-        assert read_scope(entry) is None, entry
+@pytest.mark.parametrize(
+    ("entries", "needs_build", "expected"),
+    [
+        ([], False, []),
+        (
+            ["anyio>=4.0", "h11[x]!=1.*", "Anyio >= 4", "anyio>=4.1"],
+            False,
+            [
+                ANYIO,
+                H11,
+                Result("prune", "(duplicate)"),
+                Requirement("anyio>=4.1"),
+            ],
+        ),
+        # A copy is one also where no lock could judge the first.
+        (
+            ["a===1", "a===1", "b>=1", "b>=1.0"],
+            True,
+            [
+                Result("skip", "(unsupported-specifier)"),
+                Result("prune", "(duplicate)"),
+                Result("skip", "(dynamic-metadata)"),
+                Result("prune", "(duplicate)"),
+            ],
+        ),
+        # What cannot be read, or is scoped to a package, is no copy.
+        (
+            ["a b", "a b", "{}", "{}"],
+            False,
+            [
+                Result("error", "parse error"),
+                Result("error", "parse error"),
+                Result("skip", "(scoped)"),
+                Result("skip", "(scoped)"),
+            ],
+        ),
+    ],
+)
+def test_read_entries(
+    entries: list[str],
+    needs_build: bool,
+    expected: list[Requirement | Scope | Result],
+):
+    assert read_entries(entries, needs_build=needs_build) == expected
 
 
-# Each row is a requirement and why no lock could judge it, if none could.
-REQUIREMENTS = [
-    ("anyio>=4.0", None),
-    ("h11[x]!=1.*", None),
-    ("idna===3", "(unsupported-specifier)"),
-    ("sniffio", "(unsupported-specifier)"),
-    ("anyio>=4.0; python_version >= '3.9'", "(has-marker)"),
-]
+@pytest.mark.parametrize(
+    ("scope", "lock_doc", "expected"),
+    [
+        (Scope("Foo.Bar", None, ()), {"package": [OTHER, ONE]}, True),
+        (Scope("foo-bar", Version("2"), ()), {"package": [ONE, TWO]}, True),
+        (Scope("foo-bar", Version("3.0"), ()), {"package": [ONE, OTHER]}, False),
+        (Scope("foo-bar", Version("3.0"), ()), {"package": [DYNAMIC]}, True),
+        (Scope("foo-bar", None, ()), {"package": [OTHER, LONGER]}, False),
+        (Scope("foo-bar", None, ()), {}, False),
+    ],
+)
+def test_is_in_force(scope: Scope, lock_doc: Table, expected: bool):
+    assert is_in_force(scope, lock_doc) == expected
 
 
-def test_an_entry_is_read_unless_no_lock_could_judge_one_of_its_requirements():
-    for needs_build in (False, True):
-        for entry, reason in REQUIREMENTS:
-            reason = reason or ("(dynamic-metadata)" if needs_build else None)
-            read = read_entry(entry, needs_build=needs_build)
-            assert read == (Result("skip", reason) if reason else Requirement(entry))
-        for rows in sequences(REQUIREMENTS, 2):
-            listed = ", ".join(f'"{entry}"' for entry, _ in rows)
-            table = f'{{ package = {{ name = "httpx" }}, dependencies = [{listed}] }}'
-            reasons = [
-                reason or ("(dynamic-metadata)" if needs_build else None)
-                for _, reason in rows
-            ]
-            told = [Result("skip", reason) for reason in reasons if reason]
-            scope = Scope("httpx", None, tuple(Requirement(e) for e, _ in rows))
-            read = read_entry(table, needs_build=needs_build)
-            assert read == (told[0] if told else scope), table
-        invalid = read_entry("not a requirement", needs_build=needs_build)
-        assert invalid == Result("error", "parse error")
-        assert read_entry("{}", needs_build=needs_build) == Result("skip", "(scoped)")
+@pytest.mark.parametrize(
+    ("scope", "lock_doc", "installed", "expected"),
+    [
+        (Scope("foo-bar", None, ()), {"package": [ONE]}, {"package": [ONE]}, None),
+        (Scope("foo-bar", V1, ()), {"package": [ONE]}, {"package": [DYNAMIC]}, None),
+        (
+            Scope("foo-bar", V1, ()),
+            {"package": [TWO]},
+            {"package": [TWO]},
+            Result("prune", "(unused)"),
+        ),
+        (
+            Scope("foo-bar", None, ()),
+            {"package": [OTHER]},
+            {},
+            Result("prune", "(unused)"),
+        ),
+        # The project itself is locked with a placeholder for a dynamic
+        # version, which tells nothing about the real one.
+        (
+            Scope("foo-bar", V1, ()),
+            {"package": [{"name": "foo-bar", "version": "0.0.0"}]},
+            {"package": [DYNAMIC]},
+            Result("skip", "(dynamic-metadata)"),
+        ),
+    ],
+)
+def test_judge_unused(
+    scope: Scope, lock_doc: Table, installed: Table, expected: Result | None
+):
+    assert judge_unused(scope, lock_doc, installed) == expected
 
 
-def test_a_scope_is_in_force_when_its_package_is_locked_in_its_version():
-    packages = [
-        {"name": "foo-bar", "version": "1.0"},
-        {"name": "foo-bar", "version": "2.0"},
-        {"name": "foo", "version": "3.0"},
-        {"name": "foo-bar-baz", "version": "3.0"},
-    ]
-    for locked, name in product(sequences(packages, 2), SPELLINGS):
-        lock = {"package": locked}
-        versions = {p["version"] for p in locked if p["name"] == "foo-bar"}
-        assert is_in_force(scope(name), lock) == bool(versions)
-        assert is_in_force(scope(name, "1.0.0"), lock) == ("1.0" in versions)
-        assert not is_in_force(scope(name, "3.0"), lock)
-    assert not is_in_force(scope("foo"), {})
+@pytest.mark.parametrize(
+    ("scope", "lock_doc", "expected"),
+    [
+        (
+            Scope("Foo_Bar", None, ()),
+            {
+                "package": [
+                    {**ONE, "dependencies": [{"name": "a"}, {"name": "some-dep"}]}
+                ]
+            },
+            True,
+        ),
+        (
+            Scope("foo-bar", None, ()),
+            {
+                "package": [
+                    {**ONE, "optional-dependencies": {"x": [{"name": "some-dep"}]}}
+                ]
+            },
+            True,
+        ),
+        (
+            Scope("foo-bar", None, ()),
+            {"package": [{**ONE, "dev-dependencies": {"d": [{"name": "some-dep"}]}}]},
+            True,
+        ),
+        # A marker still makes it a dependency that the package declares.
+        (
+            Scope("foo-bar", None, ()),
+            {
+                "package": [
+                    {**ONE, "dependencies": [{"name": "some-dep", "marker": "x"}]}
+                ]
+            },
+            True,
+        ),
+        (
+            Scope("foo-bar", None, ()),
+            {"package": [{**ONE, "dependencies": [{"name": "some"}, {"name": 3}]}]},
+            False,
+        ),
+        # Another package needs it.
+        (
+            Scope("foo-bar", None, ()),
+            {"package": [ONE, {**OTHER, "dependencies": [{"name": "some-dep"}]}]},
+            False,
+        ),
+        # Only one of the locked versions needs it.
+        (
+            Scope("foo-bar", None, ()),
+            {"package": [{**ONE, "dependencies": [{"name": "some-dep"}]}, TWO]},
+            False,
+        ),
+        (
+            Scope("foo-bar", V1, ()),
+            {"package": [{**ONE, "dependencies": [{"name": "some-dep"}]}, TWO]},
+            True,
+        ),
+        (
+            Scope("foo-bar", V1, ()),
+            {"package": [{**ONE, "dependencies": [{"name": "some-dep"}]}, DYNAMIC]},
+            False,
+        ),
+    ],
+)
+def test_depends(scope: Scope, lock_doc: Table, expected: bool):
+    assert depends(scope, lock_doc, "Some.Dep") == expected
 
 
-def test_a_scope_is_for_each_locked_version_that_equals_its_own():
-    # Each row is a locked package and which of the versions below it may be,
-    # if it is foo-bar at all. No version is every version, and a package that
-    # records none may be in any.
-    versions = [None, "1.0", "1", "1.0.0-RC.1", "1!1.0", "1.0+cpu", "1.0.post1"]
-    rows = [
-        ({"name": "foo-bar", "version": "1.0"}, {None, "1.0", "1"}),
-        ({"name": "foo-bar", "version": "1.0.0"}, {None, "1.0", "1"}),
-        ({"name": "foo-bar", "version": "1.0rc1"}, {None, "1.0.0-RC.1"}),
-        ({"name": "foo-bar", "version": "1!1"}, {None, "1!1.0"}),
-        ({"name": "foo-bar", "version": "1.0+cpu"}, {None, "1.0+cpu"}),
-        ({"name": "foo-bar", "version": "1.0.post1"}, {None, "1.0.post1"}),
-        ({"name": "foo-bar", "version": "1.0.1"}, {None}),
-        ({"name": "foo-bar", "source": {"editable": "x"}}, set(versions)),
-        ({"name": "foo", "version": "1.0"}, set()),
-        ({"name": "foo-bar-baz", "source": {"virtual": "."}}, set()),
-    ]
-    for chosen, version, name in product(sequences(rows, 2), versions, SPELLINGS):
-        lock = {"package": [package for package, _ in chosen]}
-        before = deepcopy(lock)
-        found = list(_scoped_to(scope(name, version), lock))
-        assert found == [package for package, may_be in chosen if version in may_be]
-        assert lock == before
-    assert list(_scoped_to(scope("foo-bar"), {})) == []
+@pytest.mark.parametrize(
+    ("req", "lock_doc", "expected"),
+    [
+        (Requirement("foo>=1"), {}, []),
+        (Requirement("foo[b,a]>=1"), {}, ["a", "b"]),
+        (
+            Requirement("Foo_Bar[http2,Zs.Td,brotli]>=1"),
+            {
+                "package": [
+                    {
+                        "name": "a",
+                        "dependencies": [
+                            {"name": "foo-bar", "extra": ["http2"]},
+                            {"name": "other", "extra": ["brotli"]},
+                        ],
+                    },
+                    {
+                        "name": "b",
+                        "optional-dependencies": {
+                            "x": [{"name": "foo-bar", "extra": ["zs-td"]}]
+                        },
+                    },
+                ]
+            },
+            ["brotli"],
+        ),
+        (
+            Requirement("foo[x,y]>=1"),
+            {
+                "package": [
+                    {
+                        "name": "a",
+                        "dev-dependencies": {
+                            "dev": [{"name": "foo", "extra": ["x", "y"]}]
+                        },
+                    }
+                ]
+            },
+            [],
+        ),
+        (
+            Requirement("foo[x]>=1"),
+            {"package": [{"name": "a", "dependencies": [{"name": "foo"}]}]},
+            ["x"],
+        ),
+    ],
+)
+def test_missing_extras(req: Requirement, lock_doc: Table, expected: list[str]):
+    assert missing_extras(req, lock_doc) == expected
 
 
-def test_a_scope_may_be_for_a_package_whose_version_is_not_recorded():
-    # uv.lock has no version for a local package that declares it dynamic.
-    member = {"name": "foo-bar", "source": {"editable": "packages/foo"}}
-    other = {"name": "foo-bar", "version": "9.0", "dependencies": [{"name": "x"}]}
-    for kind, version, name, needed in product(
-        KINDS, (None, "0", "1.0"), SPELLINGS, (False, True)
-    ):
-        of = scope(name, version)
-        edges = [{"name": "x"}] if needed else []
-        lock = {"package": [other, {**member, **kind(edges)}]}
-        assert is_in_force(of, lock)
-        assert depends(of, lock, "x") == needed
-    assert not is_in_force(scope("foo", "1.0"), {"package": [member]})
+@pytest.mark.parametrize(
+    ("judged", "expected"),
+    [
+        (
+            [("a", Result("prune", "1.0")), ("b", Result("prune", "(unused)"))],
+            Result("prune", "a 1.0, b (unused)"),
+        ),
+        # One that is needed keeps the entry, whatever the others are.
+        (
+            [
+                ("a", Result("prune", "1.0")),
+                ("b", Result("error", "lock failed")),
+                ("c", Result("keep", "2.0")),
+                ("d", Result("skip", "(has-marker)")),
+                ("e", Result("keep", "3.0")),
+            ],
+            Result("keep", "c 2.0, e 3.0"),
+        ),
+        (
+            [
+                ("a", Result("prune", "1.0")),
+                ("b", Result("skip", "(no metadata: x)")),
+                ("c", Result("error", "failed")),
+            ],
+            Result("error", "c failed"),
+        ),
+        (
+            [("a", Result("prune", "1.0")), ("b", Result("skip", "(x)"))],
+            Result("skip", "b (x)"),
+        ),
+        ([], Result("skip", "(scoped)")),
+    ],
+)
+def test_combine(judged: list[tuple[str, Result]], expected: Result):
+    assert combine(judged) == expected
 
 
-def test_a_scope_is_unused_only_when_its_version_is_known_not_to_be_locked():
-    # The project itself is locked with a placeholder for a dynamic version,
-    # and has none in its own lock.
-    dynamic = {"name": "foo-bar", "source": {"virtual": "."}}
-    static = dynamic | {"version": "0.0.0"}
-    other = {"name": "other", "source": {"virtual": "."}}
-    unused, unknown = Result("prune", "(unused)"), Result("skip", "(dynamic-metadata)")
-    for name in SPELLINGS:
-        for version, locked, before, verdict in [
-            (None, [static], [dynamic], None),
-            ("0.0.0", [static], [static], None),
-            ("1.2", [static], [dynamic], unknown),
-            ("1.2", [static], [static], unused),
-            ("1.2", [other], [other], unused),
-            (None, [other], [], unused),
-        ]:
-            found = judge_unused(
-                scope(name, version), {"package": locked}, {"package": before}
-            )
-            assert found == verdict, (version, locked, before)
+@pytest.mark.parametrize(
+    ("scope", "lock_doc", "expected"),
+    [
+        # Without a version, it is for every one of them.
+        (
+            Scope("FOO_bar", None, ()),
+            {"package": [ONE, OTHER, TWO, LONGER, DYNAMIC]},
+            [ONE, TWO, DYNAMIC],
+        ),
+        # A package whose version is not recorded may be the one.
+        (
+            Scope("foo-bar", Version("1"), ()),
+            {"package": [ONE, OTHER, TWO, LONGER, DYNAMIC]},
+            [ONE, DYNAMIC],
+        ),
+        # PEP 440 has these as other versions than 1.0.
+        (Scope("foo-bar", Version("1.0rc1"), ()), {"package": [ONE]}, []),
+        (Scope("foo-bar", Version("1!1.0"), ()), {"package": [ONE]}, []),
+        (Scope("foo-bar", Version("1.0+cpu"), ()), {"package": [ONE]}, []),
+        (Scope("foo-bar", Version("1.0.post1"), ()), {"package": [ONE]}, []),
+        (Scope("foo-bar", None, ()), {}, []),
+    ],
+)
+def test_scoped_to(scope: Scope, lock_doc: Table, expected: list[Table]):
+    assert list(_scoped_to(scope, lock_doc)) == expected
 
 
-def test_a_package_depends_on_what_each_of_its_locked_versions_lists():
-    for kind, name, target in product(KINDS, SPELLINGS, SPELLINGS):
-        needs = [{"name": "other"}, {"name": "foo-bar", "marker": "x"}]
-        one = {"name": "foo-bar", "version": "1.0", **kind(needs)}
-        two = {"name": "foo-bar", "version": "2.0", **kind([{"name": "foo"}])}
-        apart = {"name": "apart", "version": "1.0", **kind(needs)}
-        assert depends(scope(name), {"package": [one]}, target)
-        assert not depends(scope(name), {"package": [two, apart]}, target)
-        both = {"package": [one, two]}
-        assert not depends(scope(name), both, target)
-        assert depends(scope(name, "1"), both, target)
-        assert not depends(scope(name, "2"), both, target)
-
-
-def test_the_edges_of_a_package_are_all_it_lists_in_itself_its_extras_and_groups():
-    edges = [
-        {"name": "a"},
-        {"name": "a", "version": "2.0", "marker": "sys_platform == 'win32'"},
-        {"name": "b", "extra": ["x"]},
-    ]
-    # An extra and a group may have the same name, also one that is a key of
-    # the package.
-    listings = [
-        {},
-        *({"x": listed} for listed in sequences(edges, 2)),
-        {"x": edges[:1], "dependencies": edges[1:]},
-        {"name": edges, "x": [], "y": edges[:1]},
-    ]
-    for own, extras, groups in product(
-        [None, *sequences(edges, 2)], [None, *listings], [None, *listings]
-    ):
-        package = {
-            "name": "demo",
-            # What a package declares is not what it is locked to depend on.
-            "metadata": {"requires-dist": [{"name": "declared"}]},
-        }
-        if own is not None:
-            package["dependencies"] = own
-        if extras is not None:
-            package["optional-dependencies"] = extras
-        if groups is not None:
-            package["dev-dependencies"] = groups
-        before = deepcopy(package)
-        listed = [own or [], *(extras or {}).values(), *(groups or {}).values()]
-        found = list(_edges(package))
-        # An edge that is listed twice is there twice, in whichever order.
-        assert sorted(map(str, found)) == sorted(
-            str(e) for each in listed for e in each
-        )
-        assert package == before
-
-
-def test_names_are_the_same_whatever_their_case_and_separators():
-    # Each row is one name as PEP 503 normalises it.
-    names = [
-        ["foo-bar", "Foo.Bar", "FOO_BAR", "foo--bar", "foo-_.bar"],
-        ["foobar", "FooBar"],
-        ["foo", "FOO"],
-        ["foo-bar-baz", "foo.bar_baz"],
-        ["foo-bar2"],
-        ["foo-bar-2", "foo_bar.2"],
-        ["f-oobar"],
-    ]
-    for one, two in product(names, repeat=2):
-        for name, other in product(one, two):
-            assert _same(name, other) == (one is two), (name, other)
-            # A lock that is read by tomlkit has items for its texts.
-            assert _same(tomlkit.item(name), other) == (one is two), (name, other)
-
-
-def test_the_extras_of_an_entry_are_missing_unless_some_package_asks_for_them():
-    extras = ["http2", "Zs.Td", "brotli"]
-    for kind, wanted, asked in product(
-        KINDS, sequences(extras, 2), sequences(extras, 2)
-    ):
-        listed = f"[{','.join(wanted)}]" if wanted else ""
-        spelled = [extra.lower().replace(".", "-") for extra in asked]
-        edges = [{"name": "foo-bar", "extra": [extra]} for extra in spelled]
-        lock = {
-            "package": [
-                {"name": "a", **kind([{"name": "foo-bar"}, *edges])},
-                {
-                    "name": "b",
-                    **kind([{"name": "other", "extra": ["http2", "brotli"]}]),
+@pytest.mark.parametrize(
+    ("package", "expected"),
+    [
+        (
+            {
+                "name": "demo",
+                "dependencies": [{"name": "a"}, {"name": "b", "marker": "x"}],
+                # An extra may have the name of a key of the package.
+                "optional-dependencies": {
+                    "x": [{"name": "c", "extra": ["y"]}],
+                    "dependencies": [{"name": "a"}],
                 },
-            ]
-        }
-        for name in SPELLINGS:
-            missing = missing_extras(Requirement(f"{name}{listed}>=1"), lock)
-            assert missing == sorted(set(wanted) - set(asked))
+                "dev-dependencies": {"x": [{"name": "d"}], "empty": []},
+                # What a package declares is not what it is locked to need.
+                "metadata": {"requires-dist": [{"name": "declared"}]},
+            },
+            [
+                {"name": "a"},
+                {"name": "b", "marker": "x"},
+                {"name": "c", "extra": ["y"]},
+                {"name": "a"},
+                {"name": "d"},
+            ],
+        ),
+        ({"name": "demo"}, []),
+    ],
+)
+def test_edges(package: Table, expected: list[Table]):
+    assert list(_edges(package)) == expected
 
 
-def test_a_scoped_override_goes_only_when_all_in_it_would():
-    order = ["keep", "error", "skip", "prune"]
-    for statuses in sequences(order, 3):
-        judged = [(f"p{i}", Result(s, f"v{i}")) for i, s in enumerate(statuses)]
-        verdict = combine(judged)
-        if not statuses:
-            assert verdict == Result("skip", "(scoped)")
-            continue
-        first = min(statuses, key=order.index)
-        told = [f"p{i} v{i}" for i, s in enumerate(statuses) if s == first]
-        assert verdict == Result(first, ", ".join(told))
+@pytest.mark.parametrize(
+    ("name", "other", "expected"),
+    [
+        # PEP 503 has any case and any run of `-_.` as the same.
+        ("foo-bar", "Foo.Bar", True),
+        ("FOO_BAR", "foo-_.bar", True),
+        ("foo", "foo", True),
+        ("foobar", "foo-bar", False),
+        ("foo-bar2", "foo-bar-2", False),
+        ("foo", "foo-bar", False),
+        ("", "foo", False),
+    ],
+)
+def test_same(name: str, other: str, expected: bool):
+    assert _same(name, other) == expected

@@ -34,9 +34,9 @@ Example output:
 
 ```
 === override-dependencies (3 entries) ===
-[KEEP]  aiohttp>=3.13.5    3.13.3
-[PRUNE] httpx~=0.28        0.28.1
-[SKIP]  foo===1.0          (unsupported-specifier)
+[KEEP]  aiohttp>=3.13.5  3.13.3
+[PRUNE] httpx~=0.28      0.28.1
+[SKIP]  foo===1.0        (unsupported-specifier)
 
 Run with --fix to prune entries marked [PRUNE].
 ```

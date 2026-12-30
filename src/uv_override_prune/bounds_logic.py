@@ -7,16 +7,17 @@ the declared ranges that would enforce it in the entry's place.
 
 import re
 from collections.abc import Iterable, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
-from typing import cast
 
 from packaging.metadata import parse_email
-from packaging.requirements import InvalidRequirement, Requirement
+from packaging.requirements import Requirement
 from packaging.specifiers import Specifier, SpecifierSet
 from packaging.utils import canonicalize_name
 from packaging.version import Version
 
-from .lock_logic import Table, table, tables
+from .lock_logic import Table, table, tables, text, texts
+from .parse_logic import read_requirement, read_specifiers, read_version
 
 
 @dataclass(frozen=True)
@@ -40,40 +41,60 @@ def ranges_beyond(
     `!=2.6` gives `==2.6` while a lower version is resolved, and nothing
     otherwise, as a resolution only moves up from there.
     """
-    beyond = [_beyond(s) for s in specifiers if s.operator != "!="]
-    excluded = [_excluded_above(s, resolved) for s in specifiers if s.operator == "!="]
+    beyond = [_beyond(s) for s in specifiers]
+    excluded = [_excluded_above(s, resolved) for s in specifiers]
     return [SpecifierSet(b) for b in (*beyond, *excluded) if b is not None]
 
 
 def _excluded_above(spec: Specifier, resolved: Sequence[Version]) -> str | None:
+    """What `!=` excludes while a lower version is resolved; None otherwise."""
+    version = _limit_of(spec)
+    if spec.operator != "!=" or version is None:
+        return None
     if spec.version.endswith(".*"):
-        version = Version(spec.version.removesuffix(".*"))
         past = SpecifierSet(_from_next(version.epoch, version.release))
         above = any(not past.contains(v, prereleases=True) for v in resolved)
     else:
-        above = any(Version(spec.version) > v for v in resolved)
+        above = any(version > v for v in resolved)
     return f"=={spec.version}" if above else None
 
 
 def _beyond(spec: Specifier) -> str | None:
-    if spec.operator in {">=", ">"}:
+    """The range above a limit; None for one that has nothing above it.
+
+    `===` and `!=` limit no order.
+    """
+    version = _limit_of(spec)
+    if version is None:
         return None
-    if spec.operator == "~=":
-        version = Version(spec.version)
-        return _from_next(version.epoch, version.release[:-1])
-    if spec.version.endswith(".*"):
-        version = Version(spec.version.removesuffix(".*"))
-        return _from_next(version.epoch, version.release)
-    version = Version(spec.version)
-    if spec.operator != "<":
-        # A local version label is only allowed with `==`.
-        return f">{version.public}"
-    # `<3` excludes the pre-releases of 3 as well.
-    return f">={version}" if version.is_prerelease else f">={version.public}.dev0"
+    match spec.operator:
+        case "~=":
+            return _from_next(version.epoch, version.release[:-1])
+        case "==" if spec.version.endswith(".*"):
+            return _from_next(version.epoch, version.release)
+        case "==" | "<=":
+            # A local version label is only allowed with `==`.
+            return f">{version.public}"
+        case "<":
+            # `<3` excludes the pre-releases of 3 as well.
+            past = version.public if version.is_prerelease else f"{version.public}.dev0"
+            return f">={past}"
+        case _:
+            return None
+
+
+def _limit_of(spec: Specifier) -> Version | None:
+    """The version that a limit names, None for a text that is none."""
+    return read_version(spec.version.removesuffix(".*"))
 
 
 def _from_next(epoch: int, release: Sequence[int]) -> str:
-    """The range from the first version after every `release.*`."""
+    """The range from the first version after every `release.*`.
+
+    Without a release, that is every version of the epoch.
+    """
+    if not release:
+        return f">={epoch + 1}!0.dev0"
     following = (*release[:-1], release[-1] + 1)
     return f">={epoch}!{'.'.join(map(str, following))}.dev0"
 
@@ -119,12 +140,13 @@ def _ranges_in_requirements(
     """
     parsed: list[Requirement] = []
     for line in requirements:
-        try:
-            parsed.append(Requirement(line))
-        except InvalidRequirement:
-            name = _LEADING_NAME.match(line)
-            if name is None or canonicalize_name(name[1]) == target:
-                return None
+        req = read_requirement(line)
+        if req is not None:
+            parsed.append(req)
+            continue
+        name = _LEADING_NAME.match(line)
+        if name is None or canonicalize_name(name[1]) == target:
+            return None
     return _ranges_in_force(
         (r.specifier, r.marker is not None)
         for r in parsed
@@ -151,6 +173,10 @@ def _ranges_in_force(
     return (combined,)
 
 
+# A locked package, by where it is listed, or one of its extras.
+type _Node = tuple[int, str]
+
+
 def find_consumers(lock_doc: Table, pkg: str) -> list[Consumer]:
     """The packages whose declared range for `pkg` always applies.
 
@@ -166,95 +192,138 @@ def find_consumers(lock_doc: Table, pkg: str) -> list[Consumer]:
     manifest = table(lock_doc, "manifest")
     if any(_mentions(o, target) for o in tables(manifest, "overrides")):
         return []
+    packages = [*tables(lock_doc, "package"), _project_groups(manifest)]
+    members = {canonicalize_name(m) for m in texts(manifest, "members")}
+    roots = {i for i, p in enumerate(packages) if _name(p) in members or _is_project(p)}
+    # Conflicting extras and groups are locked apart from each other, so a
+    # range in one of them does not hold for the rest.
+    grouped = roots if "conflicts" not in lock_doc else set()
+    consumers = {
+        i
+        for i, extra in _reached(packages, roots, grouped)
+        for edge in _plain_edges(packages[i], extra, with_groups=i in grouped)
+        if _name(edge) == target
+    }
+    return [
+        _consumer(packages[i], manifest, target, with_groups=i in grouped)
+        for i in sorted(consumers)
+    ]
 
+
+def _project_groups(manifest: Table) -> Table:
+    """The groups of a pyproject.toml without [project] as a package.
+
+    uv.lock lists them apart, as they belong to no package.
+    """
     groups = table(manifest, "dependency-groups")
-    # Groups of a pyproject.toml without [project] belong to no package.
-    project_groups: Table = {
+    return {
         "name": "(dependency-groups)",
+        "source": {"virtual": "."},
         "dev-dependencies": groups,
         "metadata": {"requires-dev": groups},
     }
-    packages = [*tables(lock_doc, "package"), project_groups]
-    by_name: dict[str, list[int]] = {}
-    for i, p in enumerate(packages):
-        by_name.setdefault(_name(p), []).append(i)
-    members = {
-        canonicalize_name(str(m)) for m in cast(list[str], manifest.get("members", []))
-    }
-    roots = {
-        i
-        for i, p in enumerate(packages)
-        if p is project_groups or _name(p) in members or _is_project(p)
-    }
-    # Conflicting extras and groups are locked apart from each other, so a
-    # range in one of them does not hold for the rest.
-    joint = "conflicts" not in lock_doc
 
+
+def _reached(
+    packages: Sequence[Table], roots: AbstractSet[int], grouped: AbstractSet[int]
+) -> set[_Node]:
+    """What is installed in every environment.
+
+    That is what `roots` lead to without a marker. Those in `grouped` count
+    with their extras and groups.
+    """
+    by_name: dict[str, list[int]] = {}
+    for i, package in enumerate(packages):
+        by_name.setdefault(_name(package), []).append(i)
     pending = [(i, "") for i in roots]
-    if joint:
-        for i in roots:
-            extras = table(packages[i], "optional-dependencies")
-            pending += [(i, extra) for extra in extras]
-    seen: set[tuple[int, str]] = set()
-    consumers: set[int] = set()
+    for i in grouped:
+        pending += [(i, x) for x in table(packages[i], "optional-dependencies")]
+    seen: set[_Node] = set()
     while pending:
         node = pending.pop()
         if node in seen:
             continue
         seen.add(node)
         index, extra = node
-        package = packages[index]
-        if extra:
-            edges = tables(table(package, "optional-dependencies"), extra)
-        else:
-            edges = tables(package, "dependencies")
-            if index in roots and joint:
-                dev = table(package, "dev-dependencies")
-                edges += [e for group in dev for e in tables(dev, group)]
-        for edge in edges:
-            if "marker" in edge:
-                continue
-            if _name(edge) == target:
-                consumers.add(index)
-            for i in by_name[_name(edge)]:
-                if edge.get("version") in (None, packages[i].get("version")):
-                    pending.append((i, ""))
-                    chosen = cast(list[str], edge.get("extra", []))
-                    pending += [(i, str(e)) for e in chosen]
-    return [
-        _consumer(packages[i], manifest, target, with_groups=i in roots and joint)
-        for i in sorted(consumers)
-    ]
+        for edge in _plain_edges(packages[index], extra, with_groups=index in grouped):
+            for i in by_name.get(_name(edge), []):
+                if _is_of_version(edge, packages[i]):
+                    pending += [(i, ""), *((i, x) for x in texts(edge, "extra"))]
+    return seen
+
+
+def _plain_edges(package: Table, extra: str, *, with_groups: bool) -> list[Table]:
+    """What a package, or an extra of it, depends on without a marker."""
+    if extra:
+        edges = tables(table(package, "optional-dependencies"), extra)
+    else:
+        edges = tables(package, "dependencies")
+        if with_groups:
+            edges += _in_groups(table(package, "dev-dependencies"))
+    return [edge for edge in edges if "marker" not in edge]
+
+
+def _in_groups(groups: Table) -> list[Table]:
+    """What all the dependency groups list."""
+    return [each for group in groups for each in tables(groups, group)]
+
+
+def _is_of_version(named: Table, package: Table) -> bool:
+    """Whether what names a package means it in the version it is locked in.
+
+    It names a version only where that is needed to tell.
+    """
+    return named.get("version") in (None, package.get("version"))
 
 
 def _consumer(
     package: Table, manifest: Table, target: str, *, with_groups: bool
 ) -> Consumer:
-    name = str(package["name"])
-    for override in tables(manifest, "dependency-metadata"):
-        if _name(override) == _name(package) and (
-            override.get("version") in (None, package.get("version"))
-        ):
-            declared = cast(list[str], override.get("requires-dist", []))
-            return Consumer(name, _ranges_in_requirements(declared, target), None)
+    """What is known of the ranges that a package declares for `target`."""
+    name = text(package, "name")
+    given = _given_metadata(package, manifest)
+    if given is not None:
+        declared = texts(given, "requires-dist")
+        return Consumer(name, _ranges_in_requirements(declared, target), None)
     if "metadata" in package:
         metadata = table(package, "metadata")
-        lines = tables(metadata, "requires-dist")
-        if with_groups:
-            dev = table(metadata, "requires-dev")
-            lines += [line for group in dev for line in tables(dev, group)]
-        return Consumer(
-            name,
-            _ranges_in_force(
-                (SpecifierSet(str(line.get("specifier", ""))), "marker" in line)
-                for line in lines
-                if _name(line) == target
-            ),
-            None,
-        )
-    urls = [str(w.get("url", "")) for w in tables(package, "wheels")]
+        ranges = _recorded_ranges(metadata, target, with_groups=with_groups)
+        return Consumer(name, ranges, None)
+    return Consumer(name, None, _metadata_url(package))
+
+
+def _given_metadata(package: Table, manifest: Table) -> Table | None:
+    """What the project gives in place of a package's own metadata, if so."""
+    for given in tables(manifest, "dependency-metadata"):
+        if _name(given) == _name(package) and _is_of_version(given, package):
+            return given
+    return None
+
+
+def _recorded_ranges(
+    metadata: Table, target: str, *, with_groups: bool
+) -> tuple[SpecifierSet, ...] | None:
+    """The ranges for `target` that uv.lock has of a local package.
+
+    None when one of them cannot be read.
+    """
+    lines = tables(metadata, "requires-dist")
+    if with_groups:
+        lines += _in_groups(table(metadata, "requires-dev"))
+    about = [line for line in lines if _name(line) == target]
+    read = [
+        (specifiers, "marker" in line)
+        for line in about
+        if (specifiers := read_specifiers(text(line, "specifier"))) is not None
+    ]
+    return _ranges_in_force(read) if len(read) == len(about) else None
+
+
+def _metadata_url(package: Table) -> str | None:
+    """Where an index serves the metadata of a package, next to a wheel."""
+    urls = [text(wheel, "url") for wheel in tables(package, "wheels")]
     served = [f"{url}.metadata" for url in urls if url.startswith("https://")]
-    return Consumer(name, None, served[0] if served else None)
+    return served[0] if served else None
 
 
 def settle_locally(
@@ -280,9 +349,11 @@ def _mentions(override: Table, target: str) -> bool:
 
 
 def _is_project(package: Table) -> bool:
+    """Whether a package is what is locked from the lock's own directory."""
     source = table(package, "source")
     return "." in (source.get("virtual"), source.get("editable"))
 
 
 def _name(named: Table) -> str:
-    return canonicalize_name(str(named["name"]))
+    """The normalised name of a package, or of what an edge leads to."""
+    return canonicalize_name(text(named, "name"))
