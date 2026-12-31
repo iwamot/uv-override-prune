@@ -132,7 +132,7 @@ def _run_uv_lock(project_dir: Path) -> int | None:
     if uv_bin is None:
         return None
     try:
-        completed = subprocess.run(  # noqa: S603
+        completed = subprocess.run(
             lock_command(uv_bin, project_dir),
             capture_output=True,
             timeout=LOCK_TIMEOUT,
