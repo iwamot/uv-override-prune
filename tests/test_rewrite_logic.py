@@ -8,6 +8,7 @@ from tomlkit.items import Item
 
 from uv_override_prune.rewrite_logic import (
     _absolute,
+    _from_copy,
     _get_table,
     _index_locations,
     _is_same_entry,
@@ -180,6 +181,23 @@ def test_shown(item: Item, expected: str):
                 'exclude = ["/demo/packages/[ab]"]\n'
             ),
         ),
+        # The copy is the project itself, not the one it was copied from.
+        (
+            "[tool.uv.workspace]\nmembers = ['.', 'libs/*']\n",
+            Path("/a[b]c"),
+            '[tool.uv.workspace]\nmembers = [".", "/a[[]b]c/libs/*"]\n',
+        ),
+        (
+            (
+                "[tool.uv.sources]\na = { path = '.' }\n"
+                "b = { workspace = '../b' }\nc = { workspace = true }\n"
+            ),
+            DEMO,
+            (
+                "[tool.uv.sources]\na = { path = '.' }\n"
+                "b = { workspace = '/demo/../b' }\nc = { workspace = true }\n"
+            ),
+        ),
         # What a glob would read in the name of the directory is escaped, and
         # a path that is no pattern has it as it is.
         (
@@ -244,11 +262,13 @@ def test_rewrite_paths_refuses(text: str):
             tomlkit.parse(
                 "[tool.uv.sources]\na = { path = '1' }\nb = { git = '2' }\n"
                 "c = [{ path = '3' }, { index = '4' }, { path = '5' }]\nd = '6'\n"
+                "e = { workspace = '7' }\nf = { workspace = true }\n"
             ),
             [
                 ({"path": "1"}, "path"),
                 ({"path": "3"}, "path"),
                 ({"path": "5"}, "path"),
+                ({"workspace": "7"}, "workspace"),
             ],
         ),
         (
@@ -431,6 +451,24 @@ def test_get_table(
 )
 def test_absolute(path: str, expected: str):
     assert _absolute(path, DEMO) == expected
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        (".", "."),
+        ("./", "."),
+        ("../demo", "."),
+        ("/demo/", "."),
+        ("a/..", "."),
+        ("a", "/demo/a"),
+        ("..", "/demo/.."),
+        ("../demo2", "/demo/../demo2"),
+        ("/abs", "/abs"),
+    ],
+)
+def test_from_copy(path: str, expected: str):
+    assert _from_copy(path, DEMO) == expected
 
 
 @pytest.mark.parametrize(
