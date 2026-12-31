@@ -5,6 +5,7 @@ untouched lines are preserved.
 """
 
 import glob
+import os.path
 import re
 from collections.abc import Mapping, MutableMapping, Sequence
 from pathlib import Path
@@ -56,23 +57,25 @@ def _shown(item: Item) -> str:
 def rewrite_paths(text: str, original_dir: Path) -> str | ValueError:
     """Rewrite relative paths to absolutes anchored at `original_dir`.
 
-    Covers what `uv lock` reads: [tool.uv.sources] path deps,
-    [tool.uv.workspace] members and exclude, local indexes and find-links,
-    [project] readme. Build-backend-specific references (setuptools
-    packages.find, hatch build config, etc.) are not rewritten and may
-    still cause `uv lock` to fail for projects with [build-system].
+    Covers what `uv lock` reads: [tool.uv.sources] path deps and
+    workspaces, [tool.uv.workspace] members and exclude, local indexes and
+    find-links, [project] readme. Build-backend-specific references
+    (setuptools packages.find, hatch build config, etc.) are not rewritten
+    and may still cause `uv lock` to fail for projects with [build-system].
+    A source or a member that is the project itself is the copy, since the
+    one in `original_dir` would be a second project of the same name.
     Why the text cannot be read when it is no TOML.
     """
     doc = read_toml(text)
     if isinstance(doc, ValueError):
         return doc
     for held, key in _paths(doc):
-        held[key] = _absolute(str(held[key]), original_dir)
+        held[key] = _from_copy(str(held[key]), original_dir)
     # The directory is a path and not a pattern, so what a glob would read in
     # its name is escaped.
     pattern_dir = Path(glob.escape(str(original_dir)))
     for held, key in _patterns(doc):
-        held[key] = _absolute(str(held[key]), pattern_dir)
+        held[key] = _from_copy(str(held[key]), pattern_dir)
     for held, key in _index_locations(doc):
         location = str(held[key])
         if not _URL.match(location):
@@ -99,7 +102,8 @@ def _paths(doc: TOMLDocument) -> list[_Place]:
             place
             for source in sources.values()
             for each in (source if isinstance(source, list) else [source])
-            for place in _texts(each, "path")
+            for key in ("path", "workspace")
+            for place in _texts(each, key)
         ),
     ]
 
@@ -205,6 +209,14 @@ def _absolute(path: str, original_dir: Path) -> str:
         return path
     # Any `..` is left for uv to follow, as it does in the original.
     return str(original_dir / path)
+
+
+def _from_copy(path: str, original_dir: Path) -> str:
+    """The path as a copy of the project has it: "." for the project itself,
+    and anchored at `original_dir` for anything else."""
+    absolute = _absolute(path, original_dir)
+    itself = os.path.normpath(absolute) == os.path.normpath(original_dir)
+    return "." if itself else absolute
 
 
 def remove_entries(
